@@ -13,6 +13,7 @@ src/
 ├── config/              # singleton env-var config, schema-validated
 ├── controllers/         # controller-runtime reconciliation loop
 ├── github/              # GitHub App secret naming helpers
+├── gitlabClient/        # GitLab API client factory
 ├── gitProviderClients/  # Git provider abstraction
 │   ├── factory/         # creates the right provider from job.Spec.Provider
 │   └── {github,gitlab,gitea,forgejo,bitbucket}Provider/

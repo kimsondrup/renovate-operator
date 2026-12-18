@@ -12,6 +12,7 @@ import (
 	"renovate-operator/gitProviderClients/githubProvider"
 	"renovate-operator/gitProviderClients/gitlabProvider"
 	"renovate-operator/github"
+	"renovate-operator/gitlabClient"
 	"renovate-operator/internal/policy"
 	"renovate-operator/internal/telemetry"
 	"renovate-operator/internal/utils"
@@ -143,7 +144,11 @@ func buildClient(platform, endpoint, token string, triggerEvents api.WebhookTrig
 	case "github":
 		return &githubProvider.GitHubClient{Endpoint: endpoint, Token: token, HTTPClient: httpClient, TriggerEvents: triggerEvents}, nil
 	case "gitlab":
-		return &gitlabProvider.GitLabClient{Endpoint: endpoint, Token: token, HTTPClient: httpClient, TriggerEvents: triggerEvents}, nil
+		apiClient, err := gitlabClient.New(endpoint, token, httpClient)
+		if err != nil {
+			return nil, fmt.Errorf("creating GitLab client: %w", err)
+		}
+		return gitlabProvider.New(apiClient, triggerEvents), nil
 	case "gitea":
 		return &giteaProvider.GiteaClient{Endpoint: endpoint, Token: token, HTTPClient: httpClient, TriggerEvents: triggerEvents}, nil
 	case "forgejo":

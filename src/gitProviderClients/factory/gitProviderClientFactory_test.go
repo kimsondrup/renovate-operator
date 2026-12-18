@@ -2,10 +2,15 @@ package gitProviderClientFactory
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
 	api "renovate-operator/api/v1alpha1"
+	"renovate-operator/gitProviderClients"
 	"renovate-operator/gitProviderClients/githubProvider"
 	"renovate-operator/internal/policy"
 
@@ -199,5 +204,44 @@ func TestNewClient_AllowsAllowlistedEndpoint(t *testing.T) {
 	}
 	if gh := client.(*githubProvider.GitHubClient); gh.Token != "platform-token" {
 		t.Fatalf("expected the platform token, got %q", gh.Token)
+	}
+}
+
+func TestNewClient_GitLabCallsTheJobsEndpointWithItsToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if want := "/api/v4/projects/group%2Frepo/hooks"; r.URL.EscapedPath() != want {
+			t.Errorf("path = %q, want %q", r.URL.EscapedPath(), want)
+		}
+		if got := r.Header.Get("PRIVATE-TOKEN"); got != "platform-token" {
+			t.Errorf("PRIVATE-TOKEN = %q, want platform-token", got)
+		}
+		_, _ = w.Write([]byte(`[{"id": 1, "url": "https://example.com/hook", "push_events": true, "issues_events": true, "merge_requests_events": true}]`))
+	}))
+	defer srv.Close()
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secret := newSecret("renovate-secret", map[string][]byte{"RENOVATE_TOKEN": []byte("platform-token")})
+	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(secret).Build()
+	pushTriggers := api.WebhookTriggerEvents{Push: []api.PushTriggerEvent{api.PushDefaultBranch}}
+	factory := NewGitProviderClientFactory(cl, policy.Policy{AllowedHosts: []string{srvURL.Hostname()}}, pushTriggers)
+	job := newTestJob()
+	job.Spec.Provider = &api.RenovateProvider{Name: "gitlab", Endpoint: srv.URL + "/api/v4"}
+
+	client, err := factory.NewClient(context.Background(), job)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	got, err := client.ListRepoWebhooks(context.Background(), "group/repo")
+	if err != nil {
+		t.Fatalf("ListRepoWebhooks() error = %v", err)
+	}
+	// The hook subscribes to push events, so it is up to date only if the
+	// push triggers reached the provider.
+	want := []gitProviderClients.Webhook{{ID: "1", URL: "https://example.com/hook", Active: true, EventsUpToDate: true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ListRepoWebhooks() = %+v, want %+v", got, want)
 	}
 }
