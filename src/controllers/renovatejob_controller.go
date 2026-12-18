@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	api "renovate-operator/api/v1alpha1"
 	"renovate-operator/github"
+	"renovate-operator/gitlabTokens"
 	"renovate-operator/internal/policy"
 	"renovate-operator/internal/renovate"
 	"renovate-operator/internal/telemetry"
@@ -45,11 +46,14 @@ Reconciler for RenovateJob resources
 Watching for create/update/delete events and managing the schedules accordingly
 */
 type RenovateJobReconciler struct {
-	Discovery               renovate.DiscoveryAgent
-	Manager                 crdManager.RenovateJobManager
-	Scheduler               scheduler.Scheduler
-	K8sClient               client.Client
-	GithubApp               github.GithubAppToken
+	Discovery renovate.DiscoveryAgent
+	Manager   crdManager.RenovateJobManager
+	Scheduler scheduler.Scheduler
+	K8sClient client.Client
+	GithubApp github.GithubAppToken
+	// Gitlab creates and revokes the per-run tokens of RenovateJobs with
+	// spec.runTokens.gitlab. Nil leaves such jobs never ready.
+	Gitlab                  gitlabTokens.Minter
 	Policy                  policy.Policy
 	ClusterTemplatesEnabled bool
 }
@@ -102,11 +106,13 @@ func (r *RenovateJobReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if !r.ClusterTemplatesEnabled && renovateJob.Spec.TemplateRef.IsCluster() {
 			r.refuseJob(ctx, logger, jobId, policy.ReasonClusterTemplatesDisabled,
 				"ClusterRenovateJobTemplate support is disabled on this operator; use a namespaced RenovateJobTemplate instead")
+			r.endGitlabTokens(ctx, logger, renovateJob, effectiveJob)
 			return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
 		}
 
 		// Gate before anything is scheduled or created.
 		if !r.acceptJob(ctx, logger, jobId, effectiveJob, resolveErr) {
+			r.endGitlabTokens(ctx, logger, renovateJob, effectiveJob)
 			return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
 		}
 
@@ -122,6 +128,7 @@ func (r *RenovateJobReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err := r.GithubApp.EnsureToken(ctx, effectiveJob); err != nil {
 			logger.Error(err, "failed to ensure github app token")
 		}
+		r.reconcileGitlabTokens(ctx, logger, renovateJob, effectiveJob)
 		if err := renovate.EnsureRenovateConfigMap(ctx, r.K8sClient, effectiveJob); err != nil {
 			logger.Error(err, "failed to ensure renovate config configmap")
 		}
@@ -251,20 +258,78 @@ func (r *RenovateJobReconciler) ensureWebhookCleanupFinalizer(ctx context.Contex
 }
 
 func (r *RenovateJobReconciler) handleDeletion(ctx context.Context, logger logr.Logger, renovateJob *api.RenovateJob) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(renovateJob, api.FinalizerWebhookCleanup) {
-		return ctrl.Result{}, nil
+	if controllerutil.ContainsFinalizer(renovateJob, api.FinalizerWebhookCleanup) {
+		jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
+		if err := r.Manager.CleanupWebhooks(ctx, jobId); err != nil {
+			logger.Error(err, "failed to clean up webhooks during deletion, hooks may remain on the platform")
+		}
+
+		controllerutil.RemoveFinalizer(renovateJob, api.FinalizerWebhookCleanup)
+		if err := r.K8sClient.Update(ctx, renovateJob); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
-	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
-	if err := r.Manager.CleanupWebhooks(ctx, jobId); err != nil {
-		logger.Error(err, "failed to clean up webhooks during deletion, hooks may remain on the platform")
-	}
-
-	controllerutil.RemoveFinalizer(renovateJob, api.FinalizerWebhookCleanup)
-	if err := r.K8sClient.Update(ctx, renovateJob); err != nil {
-		return ctrl.Result{}, err
+	if controllerutil.ContainsFinalizer(renovateJob, api.FinalizerGitlabTokenRevoke) {
+		if r.Gitlab == nil {
+			controllerutil.RemoveFinalizer(renovateJob, api.FinalizerGitlabTokenRevoke)
+			return ctrl.Result{}, r.K8sClient.Update(ctx, renovateJob)
+		}
+		// A dangling templateRef leaves only the raw spec to revoke with.
+		effectiveJob, _ := r.Manager.ResolveEffective(ctx, renovateJob)
+		// Finalize removes the finalizer itself once done.
+		err := r.Gitlab.Finalize(ctx, renovateJob, effectiveJob)
+		if stderrors.Is(err, gitlabTokens.ErrMintRunning) {
+			// Keep the finalizer, so the tokens are revoked once that run has its token.
+			logger.Info("a run of this job is getting its GitLab token, revoking its tokens shortly")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		if err != nil {
+			logger.Error(err, "could not revoke every GitLab token of the deleted RenovateJob, retrying")
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
 	}
 	return ctrl.Result{}, nil
+}
+
+// reconcileGitlabTokens keeps a RenovateJob's per-run GitLab tokens in order:
+// it holds the job with a finalizer while it uses them, checks the minting
+// token (CredentialsReady) and ends the tokens of runs that are over.
+func (r *RenovateJobReconciler) reconcileGitlabTokens(ctx context.Context, logger logr.Logger, renovateJob, effectiveJob *api.RenovateJob) {
+	if r.Gitlab == nil {
+		return
+	}
+	if gitlabTokens.Enabled(effectiveJob) && !controllerutil.ContainsFinalizer(renovateJob, api.FinalizerGitlabTokenRevoke) {
+		controllerutil.AddFinalizer(renovateJob, api.FinalizerGitlabTokenRevoke)
+		if err := r.K8sClient.Update(ctx, renovateJob); err != nil {
+			logger.Error(err, "failed to add the GitLab token finalizer")
+			return
+		}
+	}
+	if err := r.Gitlab.Preflight(ctx, renovateJob, effectiveJob); err != nil {
+		logger.Error(err, "failed to check the GitLab credentials")
+	}
+	r.endGitlabTokens(ctx, logger, renovateJob, effectiveJob)
+}
+
+// endGitlabTokens ends the tokens of runs that are over, or every token once
+// the job no longer uses runTokens.gitlab. It also runs while the job
+// is refused, so a refused job still lets go of its tokens and projects.
+func (r *RenovateJobReconciler) endGitlabTokens(ctx context.Context, logger logr.Logger, renovateJob, effectiveJob *api.RenovateJob) {
+	// Without the effective spec, the job's tokens settings are unknown.
+	if r.Gitlab == nil || effectiveJob == nil || !controllerutil.ContainsFinalizer(renovateJob, api.FinalizerGitlabTokenRevoke) {
+		return
+	}
+	if !gitlabTokens.Enabled(effectiveJob) {
+		// Finalize removes the finalizer itself once done.
+		if err := r.Gitlab.Finalize(ctx, renovateJob, effectiveJob); err != nil {
+			logger.Info("could not end the GitLab tokens of a job that no longer uses them, retrying on the next reconcile", "reason", err.Error())
+		}
+		return
+	}
+	if err := r.Gitlab.Sweep(ctx, effectiveJob); err != nil {
+		logger.Error(err, "failed to revoke finished runs' GitLab tokens, retrying on the next reconcile")
+	}
 }
 
 func createScheduler(logger logr.Logger, renovateJob *api.RenovateJob, reconciler *RenovateJobReconciler) {
@@ -302,6 +367,11 @@ func createScheduler(logger logr.Logger, renovateJob *api.RenovateJob, reconcile
 			// so the attribute is what tells this run from a successful one.
 			span.SetAttributes(attribute.Bool("renovate_operator.renovatejob.suspended", true))
 			logger.V(1).Info("RenovateJob is suspended, skipping its scheduled run")
+			return scheduler.ErrSkipped
+		}
+		if stderrors.Is(err, gitlabTokens.ErrNotReady) {
+			span.SetAttributes(attribute.Bool("renovate_operator.renovatejob.credentials_not_ready", true))
+			logger.Info("skipping the scheduled run", "reason", err.Error())
 			return scheduler.ErrSkipped
 		}
 		if err != nil {
@@ -405,6 +475,9 @@ func (r *RenovateJobReconciler) handleAnnotationTriggers(ctx context.Context, lo
 		case stderrors.Is(err, renovate.ErrRenovateJobSuspended):
 			// Left in place, so the discovery runs once the job is resumed.
 			logger.V(1).Info("discovery trigger held while the RenovateJob is suspended")
+		case stderrors.Is(err, gitlabTokens.ErrNotReady):
+			// Left in place, so the discovery runs once it can get its token.
+			logger.V(1).Info("discovery trigger held", "reason", err.Error())
 		case err != nil:
 			logger.Error(err, "failed to trigger discovery")
 		default:

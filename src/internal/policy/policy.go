@@ -149,6 +149,70 @@ func ValidateSpecConsistency(spec api.RenovateJobSpec) error {
 			}
 		}
 	}
+	if spec.RunTokens.Gitlab != nil {
+		return validateGitlabRunTokens(spec)
+	}
+	return nil
+}
+
+// validateGitlabRunTokens keeps the per-run token the only GitLab token
+// a pod sees, and the minting token out of every pod.
+func validateGitlabRunTokens(spec api.RenovateJobSpec) error {
+	cfg := spec.RunTokens.Gitlab
+	const suffix = ", on the RenovateJob or on the template it references"
+	if !spec.Provider.Is("gitlab") {
+		return violationf(ReasonInvalidSpec, "spec.runTokens.gitlab requires spec.provider.name gitlab"+suffix)
+	}
+	if err := cfg.Validate(); err != nil {
+		return violationf(ReasonInvalidSpec, "spec.runTokens.gitlab.%s%s", err.Error(), suffix)
+	}
+	// spec.extraEnv takes precedence over envFrom, so it would replace the run's token.
+	for _, env := range spec.ExtraEnv {
+		if env.Name == "RENOVATE_TOKEN" {
+			return violationf(ReasonInvalidSpec, "spec.extraEnv must not set RENOVATE_TOKEN while spec.runTokens.gitlab is set"+suffix)
+		}
+	}
+	minting := cfg.SecretName
+	mounted := func(where string) error {
+		return violationf(ReasonInvalidSpec, "%s must not reference the minting token Secret %s: it never goes into a pod%s", where, minting, suffix)
+	}
+	if spec.SecretRef == minting {
+		return mounted("spec.secretRef")
+	}
+	inEnvFrom := func(from corev1.EnvFromSource) bool {
+		return from.SecretRef != nil && from.SecretRef.Name == minting
+	}
+	inEnv := func(env corev1.EnvVar) bool {
+		return env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == minting
+	}
+	if slices.ContainsFunc(spec.ExtraEnvFrom, inEnvFrom) {
+		return mounted("spec.extraEnvFrom")
+	}
+	if slices.ContainsFunc(spec.ExtraEnv, inEnv) {
+		return mounted("spec.extraEnv")
+	}
+	for i, ic := range spec.InitContainers {
+		if slices.ContainsFunc(ic.EnvFrom, inEnvFrom) || slices.ContainsFunc(ic.Env, inEnv) {
+			return mounted(fmt.Sprintf("spec.initContainers[%d]", i))
+		}
+	}
+	for _, vol := range spec.ExtraVolumes {
+		if vol.Secret != nil && vol.Secret.SecretName == minting {
+			return mounted("spec.extraVolumes")
+		}
+		if vol.Projected != nil {
+			for _, src := range vol.Projected.Sources {
+				if src.Secret != nil && src.Secret.Name == minting {
+					return mounted("spec.extraVolumes")
+				}
+			}
+		}
+	}
+	// Without its own token, webhook sync would have nothing that may manage
+	// hooks: the minting token is not used for anything but tokens and lookups.
+	if w := spec.Webhook; w != nil && w.Enabled && w.Sync != nil && w.Sync.Enabled && w.Sync.SecretRef == nil {
+		return violationf(ReasonInvalidSpec, "spec.webhook.sync.secretRef must be set while spec.runTokens.gitlab is set: managing hooks needs a Maintainer token of its own"+suffix)
+	}
 	return nil
 }
 

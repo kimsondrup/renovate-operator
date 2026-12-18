@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	api "renovate-operator/api/v1alpha1"
+	"renovate-operator/gitlabTokens"
 	crdmanager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/renovate"
 	"renovate-operator/internal/telemetry"
@@ -669,6 +670,14 @@ func (s *Server) runDiscoveryForProject(w http.ResponseWriter, r *http.Request) 
 	if stderrors.Is(err, renovate.ErrRenovateJobSuspended) {
 		writeError(w, HttpResultError{
 			Message:    "the RenovateJob is suspended, resume it to run a discovery",
+			StatusCode: http.StatusConflict,
+			Error:      err,
+		})
+		return
+	}
+	if stderrors.Is(err, gitlabTokens.ErrNotReady) {
+		writeError(w, HttpResultError{
+			Message:    "the RenovateJob cannot get a GitLab token now: see its CredentialsReady condition, or try again in a minute if that is True",
 			StatusCode: http.StatusConflict,
 			Error:      err,
 		})

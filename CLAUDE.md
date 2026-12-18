@@ -14,6 +14,7 @@ src/
 ├── controllers/         # controller-runtime reconciliation loop
 ├── github/              # GitHub App secret naming helpers
 ├── gitlabClient/        # GitLab API client factory
+├── gitlabTokens/        # per-run GitLab fine-grained tokens: mint, record, revoke (spec.runTokens.gitlab)
 ├── gitProviderClients/  # Git provider abstraction
 │   ├── factory/         # creates the right provider from job.Spec.Provider
 │   └── {github,gitlab,gitea,forgejo,bitbucket}Provider/

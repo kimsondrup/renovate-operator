@@ -535,3 +535,28 @@ func TestWebhookURLForJobErrorsForUnsupportedPlatform(t *testing.T) {
 		t.Fatal("expected error for platform without webhook endpoint")
 	}
 }
+
+// Fails if the project data the UI API serves carries the project's GitLab
+// token record, which the dashboard does not show.
+func TestProjectDataLeavesOutTheGitlabToken(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := api.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+	rp := makeProject("job1", "default", "a", api.JobStatusCompleted)
+	rp.Status.ExecutorToken = &api.GitlabIssuedToken{ID: 1001, Error: "revoking: 500"}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(makeJob("job1", "default"), rp).Build()
+	log, err := logStore.NewLogStore(logr.Logger{}, "memory", kvstore.ValkeyConfig{}, objectstore.S3Config{}, logStore.S3LogOptions{})
+	if err != nil {
+		t.Fatalf("failed to initialise logStore")
+	}
+	mgr := NewRenovateJobManager(cl, nil, logr.Logger{}, log, nil, testPolicy())
+
+	all, err := mgr.GetProjectsForRenovateJob(context.Background(), RenovateJobIdentifier{Name: "job1", Namespace: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Status != api.JobStatusCompleted || all[0].ExecutorToken != nil {
+		t.Errorf("projects %+v, want project a, completed, without a token record", all)
+	}
+}

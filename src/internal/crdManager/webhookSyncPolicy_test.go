@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -433,5 +434,87 @@ func TestRunWebhookSyncRegularSyncFailsOpen(t *testing.T) {
 	}
 	if failed["org/a"] == nil {
 		t.Fatalf("expected the failure to be reported per project, got %v", failed)
+	}
+}
+
+// holdProject gives a project a finalizer and deletes it, so it stays listed,
+// as while its GitLab token is still to be revoked.
+func holdProject(t *testing.T, mgr *renovateJobManager, name string) {
+	t.Helper()
+	ctx := context.Background()
+	rp := &api.RenovateProject{}
+	if err := mgr.client.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, rp); err != nil {
+		t.Fatal(err)
+	}
+	rp.Finalizers = []string{api.FinalizerGitlabTokenRevoke}
+	if err := mgr.client.Update(ctx, rp); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.client.Delete(ctx, rp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Fails if the webhook of a removed project that is still listed is ensured
+// and removed at the same time, which can leave or recreate it for good.
+func TestSyncWebhooksOnlyRemovesTheHookOfARemovedProject(t *testing.T) {
+	provider := &recordingProvider{}
+	mgr, job, _ := refreshManager(t, provider, map[string]string{"org/kept": "", "org/gone": ""})
+	job.Namespace = "default"
+	job.Spec.Webhook.Enabled = true
+	job.Spec.Webhook.Sync = &api.RenovateWebhookSync{Enabled: true}
+	if err := mgr.client.Create(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	holdProject(t, mgr, "org-gone")
+
+	if err := mgr.SyncWebhooks(context.Background(), RenovateJobIdentifier{Name: "j", Namespace: "default"}, []string{"org/gone"}); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(provider.listed)
+	if want := []string{"org/gone", "org/kept"}; !slices.Equal(provider.listed, want) {
+		t.Errorf("projects whose hooks were listed: %v, want each once: %v", provider.listed, want)
+	}
+	if want := []string{"org/gone"}; !slices.Equal(provider.deleted, want) {
+		t.Errorf("hooks deleted for %v, want %v", provider.deleted, want)
+	}
+}
+
+// Fails if a rotated webhook token is pushed to a project being deleted: that
+// would create its webhook again after it was removed.
+func TestRefreshWebhookAuthSkipsAProjectBeingDeleted(t *testing.T) {
+	provider := &recordingProvider{}
+	mgr, job, _ := refreshManager(t, provider, map[string]string{"org/kept": "", "org/gone": ""})
+	holdProject(t, mgr, "org-gone")
+
+	if err := mgr.RefreshWebhookAuth(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"org/kept"}; !slices.Equal(provider.listed, want) {
+		t.Errorf("projects whose hooks were listed: %v, want %v", provider.listed, want)
+	}
+}
+
+// Fails if a project being deleted does not record that discovery found its
+// repository again, or still says so once a later discovery did not.
+func TestReconcileProjectsMarksAProjectFoundAgainWhileBeingDeleted(t *testing.T) {
+	ctx := context.Background()
+	mgr, job, _ := refreshManager(t, &recordingProvider{}, map[string]string{"org/a": ""})
+	job.Namespace = "default"
+	holdProject(t, mgr, "org-a")
+	for _, tc := range []struct {
+		discovered []string
+		want       string
+	}{{[]string{"org/a"}, "true"}, {nil, ""}} {
+		if _, err := mgr.ReconcileProjects(ctx, job, tc.discovered); err != nil {
+			t.Fatal(err)
+		}
+		rp := &api.RenovateProject{}
+		if err := mgr.client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "org-a"}, rp); err != nil {
+			t.Fatal(err)
+		}
+		if got := rp.Annotations[api.RediscoveredAnnotationKey]; got != tc.want {
+			t.Errorf("after discovering %v: rediscovered annotation %q, want %q", tc.discovered, got, tc.want)
+		}
 	}
 }

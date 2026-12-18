@@ -63,7 +63,15 @@ func (f *gitProviderClientFactory) NewClient(ctx context.Context, job *api.Renov
 		return nil, err
 	}
 
-	token, err := readToken(ctx, f.client, job, platform)
+	var token string
+	var err error
+	if job.Spec.RunTokens.Gitlab != nil && platform == "gitlab" {
+		// The operator's own calls use the minting token: secretRef holds no
+		// GitLab token for such a job, and runs' tokens are gone after the run.
+		token, err = f.readMintingToken(ctx, job)
+	} else {
+		token, err = readToken(ctx, f.client, job, platform)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read platform token for fork filtering: %w", err)
 	}
@@ -115,6 +123,26 @@ func (f *gitProviderClientFactory) NewClientWithTokenRef(ctx context.Context, jo
 	}
 
 	return buildClient(platform, endpoint, token, job.Spec.Webhook.TriggerEvents(f.triggerEvents))
+}
+
+// readMintingToken reads the GitLab minting token of a job with
+// spec.runTokens.gitlab, which needs the allow-ref opt-in like any
+// Secret read at a caller-chosen key.
+func (f *gitProviderClientFactory) readMintingToken(ctx context.Context, job *api.RenovateJob) (string, error) {
+	cfg := job.Spec.RunTokens.Gitlab
+	secret := &corev1.Secret{}
+	if err := f.client.Get(ctx, client.ObjectKey{Name: cfg.SecretName, Namespace: job.Namespace}, secret); err != nil {
+		return "", fmt.Errorf("failed to get secret %s: %w", cfg.SecretName, err)
+	}
+	if err := f.policy.ValidateReferencedSecret(secret); err != nil {
+		metricStore.IncPolicyDenial(ctx, "secret_ref")
+		return "", err
+	}
+	val := strings.TrimSpace(string(secret.Data[cfg.TokenSecretKey]))
+	if val == "" {
+		return "", fmt.Errorf("secret key %s not found in secret %s", cfg.TokenSecretKey, cfg.SecretName)
+	}
+	return val, nil
 }
 
 // validateEndpoint bounds the host the platform client will authenticate to. An

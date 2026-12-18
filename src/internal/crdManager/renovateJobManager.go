@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 /*
@@ -184,10 +186,14 @@ func (r *renovateJobManager) loadEffectiveJob(ctx context.Context, name, namespa
 
 // toRenovateProjectStatus converts a RenovateProject CRD object into the internal DTO.
 func toRenovateProjectStatus(p *api.RenovateProject) RenovateProjectStatus {
+	state := p.Status
+	// The GitLab token record is the operator's own, and the UI API would
+	// otherwise send it to browsers.
+	state.ExecutorToken = nil
 	return RenovateProjectStatus{
 		Name:                 p.Spec.Project,
 		Namespace:            p.Namespace,
-		RenovateProjectState: p.Status,
+		RenovateProjectState: state,
 	}
 }
 
@@ -413,7 +419,15 @@ func (r *renovateJobManager) ReconcileProjects(ctx context.Context, renovateJob 
 	// Delete RenovateProject objects for repos that are no longer discovered.
 	var removed []string
 	for name, rp := range existingByName {
-		if _, exists := newProjectSet[name]; !exists {
+		_, exists := newProjectSet[name]
+		if !rp.DeletionTimestamp.IsZero() {
+			// Its finalizer still holds it: whoever removes that creates the
+			// project again if it is discovered by then.
+			if err := markRediscovered(ctx, r.client, rp, exists); err != nil {
+				r.logger.Error(err, "failed to mark a RenovateProject being deleted", "project", name)
+			}
+		}
+		if !exists {
 			removed = append(removed, name)
 			metricStore.DeleteProjectMetrics(renovateJob.Namespace, renovateJob.Name, name)
 			if err := r.client.Delete(ctx, rp); err != nil && !apierrors.IsNotFound(err) {
@@ -427,23 +441,44 @@ func (r *renovateJobManager) ReconcileProjects(ctx context.Context, renovateJob 
 		if _, exists := existingByName[project]; exists {
 			continue
 		}
-		rp := buildRenovateProject(renovateJob, project)
-		if err := r.client.Create(ctx, rp); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				continue
-			}
-			return nil, fmt.Errorf("failed to create RenovateProject for %s: %w", project, err)
-		}
-		rp.Status = api.RenovateProjectState{
-			Status:         api.JobStatusScheduled,
-			LastTransition: v1.Now(),
-		}
-		if err := r.client.Status().Update(ctx, rp); err != nil {
-			r.logger.Error(err, "failed to set initial status for RenovateProject", "project", project)
+		if err := CreateRenovateProject(ctx, r.client, renovateJob, project); err != nil {
+			return nil, err
 		}
 	}
 
 	return removed, nil
+}
+
+// CreateRenovateProject creates the RenovateProject of a discovered repository
+// and queues its first run. One that exists is left as it is.
+func CreateRenovateProject(ctx context.Context, c client.Client, job *api.RenovateJob, project string) error {
+	rp := buildRenovateProject(job, project)
+	if err := c.Create(ctx, rp); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to create RenovateProject for %s: %w", project, err)
+	}
+	rp.Status = api.RenovateProjectState{
+		Status:         api.JobStatusScheduled,
+		LastTransition: v1.Now(),
+	}
+	if err := c.Status().Update(ctx, rp); err != nil {
+		log.FromContext(ctx).Error(err, "failed to set initial status for RenovateProject", "project", project)
+	}
+	return nil
+}
+
+// markRediscovered records on a RenovateProject being deleted whether the
+// latest discovery found its repository again.
+func markRediscovered(ctx context.Context, c client.Client, rp *api.RenovateProject, found bool) error {
+	switch {
+	case !found:
+		return RemoveAnnotation(ctx, c, rp, api.RediscoveredAnnotationKey)
+	case rp.Annotations[api.RediscoveredAnnotationKey] != "true":
+		return AddAnnotation(ctx, c, rp, api.RediscoveredAnnotationKey, "true")
+	}
+	return nil
 }
 
 func (r *renovateJobManager) SyncWebhooks(ctx context.Context, job RenovateJobIdentifier, removedProjects []string) error {
@@ -469,9 +504,12 @@ func (r *renovateJobManager) SyncWebhooks(ctx context.Context, job RenovateJobId
 	}
 	syncEnabled := webhook.Enabled && webhook.Sync.Enabled
 
+	// A removed project can still be listed while a finalizer holds it.
 	current := make([]string, 0, len(projectList.Items))
 	for _, p := range projectList.Items {
-		current = append(current, p.Spec.Project)
+		if !slices.Contains(removedProjects, p.Spec.Project) {
+			current = append(current, p.Spec.Project)
+		}
 	}
 	var desired, removed []string
 	if syncEnabled {
@@ -525,7 +563,7 @@ func (r *renovateJobManager) RefreshWebhookAuth(ctx context.Context, effectiveJo
 	desired := make([]string, 0)
 	for i := range projectList.Items {
 		p := &projectList.Items[i]
-		if p.Annotations[api.WebhookAuthSecretVersionAnnotationKey] == version {
+		if !p.DeletionTimestamp.IsZero() || p.Annotations[api.WebhookAuthSecretVersionAnnotationKey] == version {
 			continue
 		}
 		stale[p.Spec.Project] = p

@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 
 	api "renovate-operator/api/v1alpha1"
+	"renovate-operator/gitlabTokens"
 	crdmanager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/renovate"
 )
@@ -65,33 +66,43 @@ func TestGetRenovateJobsReportsSuspendedJob(t *testing.T) {
 	}
 }
 
-func TestRunDiscoveryForProjectRefusesSuspendedJob(t *testing.T) {
-	server := &Server{
-		manager: &mockRenovateJobManager{
-			getRenovateJobFunc: func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
-				return &api.RenovateJob{Name: name, Namespace: namespace, Spec: api.RenovateJobSpec{Suspend: new(true)}}, nil
-			},
-		},
-		discovery: &mockDiscoveryAgent{
-			getDiscoveryJobStatusFunc: func(ctx context.Context, job *api.RenovateJob) (api.RenovateProjectStatus, error) {
-				return api.JobStatusCompleted, nil
-			},
-			createDiscoveryJobFunc: func(ctx context.Context, job api.RenovateJob) error {
-				return renovate.ErrRenovateJobSuspended
-			},
-		},
-		logger: logr.Discard(),
-	}
+// Fails if a discovery asked for while it cannot start, as while the job is
+// suspended or cannot get its GitLab token, is answered as anything but a
+// conflict with the job's state: it is no server error.
+func TestRunDiscoveryForProjectRefusesAJobThatCannotStart(t *testing.T) {
+	for name, cannotStart := range map[string]error{
+		"suspended":           renovate.ErrRenovateJobSuspended,
+		"no GitLab token yet": fmt.Errorf("%w: its CredentialsReady condition is not True", gitlabTokens.ErrNotReady),
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &Server{
+				manager: &mockRenovateJobManager{
+					getRenovateJobFunc: func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
+						return &api.RenovateJob{Name: name, Namespace: namespace}, nil
+					},
+				},
+				discovery: &mockDiscoveryAgent{
+					getDiscoveryJobStatusFunc: func(ctx context.Context, job *api.RenovateJob) (api.RenovateProjectStatus, error) {
+						return api.JobStatusCompleted, nil
+					},
+					createDiscoveryJobFunc: func(ctx context.Context, job api.RenovateJob) error {
+						return cannotStart
+					},
+				},
+				logger: logr.Discard(),
+			}
 
-	body, _ := json.Marshal(map[string]string{"renovateJob": "job1", "namespace": "default"})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/discovery/start", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
+			body, _ := json.Marshal(map[string]string{"renovateJob": "job1", "namespace": "default"})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/discovery/start", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
 
-	server.runDiscoveryForProject(w, req)
+			server.runDiscoveryForProject(w, req)
 
-	if w.Code != http.StatusConflict {
-		t.Errorf("expected status %d, got %d", http.StatusConflict, w.Code)
+			if w.Code != http.StatusConflict {
+				t.Errorf("expected status %d, got %d", http.StatusConflict, w.Code)
+			}
+		})
 	}
 }
 

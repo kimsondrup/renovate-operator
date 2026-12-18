@@ -28,6 +28,45 @@ type jobBuildConfig struct {
 	redisSecretName  string
 	carrier          propagation.MapCarrier
 	executionOptions *api.RenovateExecutionOptions
+	// gitlabTokenSecretName is the Secret holding this run's own GitLab token
+	// (spec.runTokens.gitlab). Mounted last so its RENOVATE_TOKEN wins.
+	gitlabTokenSecretName string
+	gitlabTokenID         int64
+}
+
+func withGitlabToken(secretName string, tokenID int64) jobBuildOpt {
+	return func(c *jobBuildConfig) {
+		c.gitlabTokenSecretName = secretName
+		c.gitlabTokenID = tokenID
+	}
+}
+
+// annotateRunToken records on the Job which token it runs with, so the end of
+// the run revokes exactly that token.
+func annotateRunToken(job *batchv1.Job, cfg *jobBuildConfig) {
+	if cfg.gitlabTokenID == 0 {
+		return
+	}
+	// a copy, since the map may be the RenovateJob spec's own
+	annotations := maps.Clone(job.Annotations)
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[api.RunTokenIDAnnotationKey] = strconv.FormatInt(cfg.gitlabTokenID, 10)
+	job.Annotations = annotations
+}
+
+// runTokenEnvFrom appends the run's own GitLab token Secret, if any, after
+// every other source, since the last source wins for a duplicate key.
+func runTokenEnvFrom(envFrom []v1.EnvFromSource, cfg *jobBuildConfig) []v1.EnvFromSource {
+	if cfg.gitlabTokenSecretName == "" {
+		return envFrom
+	}
+	return append(envFrom, v1.EnvFromSource{
+		SecretRef: &v1.SecretEnvSource{
+			LocalObjectReference: v1.LocalObjectReference{Name: cfg.gitlabTokenSecretName},
+		},
+	})
 }
 
 func withRedisSecret(name string) jobBuildOpt {
@@ -91,6 +130,7 @@ func newDiscoveryJob(job *api.RenovateJob, opts ...jobBuildOpt) *batchv1.Job {
 			},
 		})
 	}
+	envFromSecrets = runTokenEnvFrom(envFromSecrets, cfg)
 
 	volumes, volumeMounts := getVolumeAndMounts(job)
 
@@ -149,6 +189,7 @@ cat "$BASE_DIR/repos.json" && echo`
 		batchJob.Labels = job.Spec.Metadata.Labels
 		batchJob.Spec.Template.Labels = job.Spec.Metadata.Labels
 	}
+	annotateRunToken(batchJob, cfg)
 	return batchJob
 }
 
@@ -178,6 +219,7 @@ func newRenovateJob(job *api.RenovateJob, project string, opts ...jobBuildOpt) *
 			},
 		})
 	}
+	envFromSecrets = runTokenEnvFrom(envFromSecrets, cfg)
 
 	volumes, volumeMounts := getVolumeAndMounts(job)
 
@@ -246,6 +288,7 @@ func newRenovateJob(job *api.RenovateJob, project string, opts ...jobBuildOpt) *
 		}
 		batchJob.Annotations = annotations
 	}
+	annotateRunToken(batchJob, cfg)
 	return batchJob
 }
 

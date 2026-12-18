@@ -245,3 +245,60 @@ func TestNewClient_GitLabCallsTheJobsEndpointWithItsToken(t *testing.T) {
 		t.Errorf("ListRepoWebhooks() = %+v, want %+v", got, want)
 	}
 }
+
+// fineGrainedJob is newTestJob on the GitLab at endpoint, with
+// runTokens.gitlab whose minting token is at key token of Secret
+// minter.
+func fineGrainedJob(endpoint string) *api.RenovateJob {
+	job := newTestJob()
+	job.Spec.Provider = &api.RenovateProvider{Name: "gitlab", Endpoint: endpoint}
+	job.Spec.RunTokens.Gitlab = &api.GitlabRunTokens{SecretName: "minter", TokenSecretKey: "token"}
+	return job
+}
+
+// Fails if the fork filter of a job with runTokens.gitlab calls GitLab
+// with anything but the minting token: secretRef holds no GitLab token for
+// such a job.
+func TestNewClient_GitLabFineGrainedTokensCallsWithTheMintingToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("PRIVATE-TOKEN"); got != "minting-token" {
+			t.Errorf("PRIVATE-TOKEN = %q, want minting-token", got)
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(
+		newSecret("renovate-secret", map[string][]byte{"RENOVATE_TOKEN": []byte("platform-token")}),
+		newSecret("minter", map[string][]byte{"token": []byte("minting-token")}),
+	).Build()
+	factory := NewGitProviderClientFactory(cl, policy.Policy{AllowedHosts: []string{srvURL.Hostname()}}, api.DefaultWebhookTriggerEvents())
+
+	client, err := factory.NewClient(context.Background(), fineGrainedJob(srv.URL+"/api/v4"))
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	if _, err := client.ListRepoWebhooks(context.Background(), "group/repo"); err != nil {
+		t.Fatalf("ListRepoWebhooks() error = %v", err)
+	}
+}
+
+// Fails if the minting token is read from a Secret that has not opted in to
+// being referenced with the allow-ref label.
+func TestNewClient_GitLabFineGrainedTokensNeedsAnOptedInMintingSecret(t *testing.T) {
+	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(
+		newSecret("renovate-secret", map[string][]byte{"RENOVATE_TOKEN": []byte("platform-token")}),
+		newUnlabeledSecret("minter", map[string][]byte{"token": []byte("minting-token")}),
+	).Build()
+	factory := NewGitProviderClientFactory(cl, policy.Policy{AllowedHosts: []string{"gitlab.example.com"}}, api.DefaultWebhookTriggerEvents())
+
+	_, err := factory.NewClient(context.Background(), fineGrainedJob("https://gitlab.example.com/api/v4"))
+	const want = `failed to read platform token for fork filtering: secret "minter" is not opted in to being referenced by a RenovateJob; ` +
+		`label it renovate-operator.mogenius.com/allow-ref="true", or set policy.requireSecretRefOptIn=false to disable this check`
+	if err == nil || err.Error() != want {
+		t.Errorf("NewClient() error = %v, want %q", err, want)
+	}
+}

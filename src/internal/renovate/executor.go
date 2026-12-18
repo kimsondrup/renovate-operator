@@ -9,6 +9,7 @@ import (
 
 	api "renovate-operator/api/v1alpha1"
 	"renovate-operator/config"
+	"renovate-operator/gitlabTokens"
 	"renovate-operator/health"
 	"renovate-operator/metricStore"
 
@@ -59,14 +60,17 @@ type renovateExecutor struct {
 	logStore  logStore.LogStore
 	logReader podLogs.PodLogReader
 	policy    policy.Policy
+	gitlab    gitlabTokens.Minter
 }
 
 type executionOptions struct {
 	globalParallelism int
 }
 
-func NewRenovateExecutor(scheme *runtime.Scheme, manager crdManager.RenovateJobManager, client client.Client, logger logr.Logger, health health.HealthCheck, ls logStore.LogStore, lr podLogs.PodLogReader, p policy.Policy) RenovateExecutor {
+func NewRenovateExecutor(scheme *runtime.Scheme, manager crdManager.RenovateJobManager, client client.Client, logger logr.Logger, health health.HealthCheck, ls logStore.LogStore, lr podLogs.PodLogReader, p policy.Policy, opts ...Option) RenovateExecutor {
+	o := applyOptions(opts)
 	return &renovateExecutor{
+		gitlab:    o.gitlab,
 		client:    client,
 		scheme:    scheme,
 		manager:   manager,
@@ -246,6 +250,9 @@ func (e *renovateExecutor) ProcessProjectJobResult(ctx context.Context, k8sJob *
 		return nil
 	}
 
+	// The run is over: its token goes first, before anything slower.
+	e.revokeFinished(ctx, k8sJob, jobId.Name, jobId.Namespace, project)
+
 	// Job finished — collect metrics and update CRD status.
 	newProjectStatus := &types.RenovateStatusUpdate{
 		Status:   newStatus,
@@ -379,6 +386,14 @@ func (e *renovateExecutor) acceptedCandidates(ctx context.Context, renovateJobs 
 			continue
 		}
 
+		// A job whose runs get their own GitLab token waits until the operator
+		// can create them; its projects stay queued meanwhile.
+		if gitlabTokens.Enabled(renovateJob) && (e.gitlab == nil || !gitlabTokens.Ready(renovateJob)) {
+			log.FromContext(ctx).V(1).Info("skipping RenovateJob whose GitLab credentials are not ready",
+				"renovateJob", renovateJob.Name, "namespace", renovateJob.Namespace)
+			continue
+		}
+
 		oldestWait := time.Now()
 		startIdx := len(candidates)
 
@@ -427,11 +442,13 @@ func (e *renovateExecutor) dispatchScheduled(ctx context.Context, renovateJobs [
 		return candidates[i].jobOldestWait.Before(candidates[j].jobOldestWait)
 	})
 
+	// Pick what this tick dispatches first. Runs that need no GitLab token start
+	// at once, so a slow GitLab does not hold them up. The tokens of the others
+	// are created in parallel: at most maxParallelMints, all at once, so no
+	// token waits long for its Job, see gitlabTokens' grace period.
+	var ready, needToken []scheduledCandidate
 	for _, candidate := range candidates {
-		renovateJob := candidate.renovateJob
-		project := candidate.project
-		jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
-		key := jobId.Fullname()
+		key := (&crdManager.RenovateJobIdentifier{Name: candidate.renovateJob.Name, Namespace: candidate.renovateJob.Namespace}).Fullname()
 
 		// Stop entirely if the global limit is reached.
 		if options.globalParallelism > 0 && globalRunning >= options.globalParallelism {
@@ -440,76 +457,126 @@ func (e *renovateExecutor) dispatchScheduled(ctx context.Context, renovateJobs [
 		}
 
 		// Skip this candidate if its job has reached its per-job limit.
-		if perJobRunning[key] >= int(renovateJob.Spec.Parallelism) {
+		if perJobRunning[key] >= int(candidate.renovateJob.Spec.Parallelism) {
 			continue
 		}
-
-		redisSecret, err := createRedisURLSecret(ctx, e.client, renovateJob.Namespace, renovateJob.Name, project.Name, string(crdManager.ExecutorJobType))
-		if err != nil {
-			return fmt.Errorf("failed to create redis url secret: %w", err)
+		if !gitlabTokens.Enabled(candidate.renovateJob) {
+			ready = append(ready, candidate)
+		} else if len(needToken) < maxParallelMints {
+			needToken = append(needToken, candidate)
+		} else {
+			continue
 		}
-		var redisSecretName string
-		if redisSecret != nil {
-			redisSecretName = redisSecret.Name
-		}
-
-		carrier := propagation.MapCarrier{}
-		otel.GetTextMapPropagator().Inject(ctx, carrier)
-		k8sJob := newRenovateJob(renovateJob, project.Name,
-			withCarrier(carrier),
-			withRedisSecret(redisSecretName),
-			withExecutionOptions(project.ExecutionOptions),
-		)
-
-		var renovateProject api.RenovateProject
-		if err := e.client.Get(ctx, client.ObjectKey{
-			Name:      utils.RenovateProjectCRDName(renovateJob.Name, project.Name),
-			Namespace: renovateJob.Namespace,
-		}, &renovateProject); err != nil {
-			return fmt.Errorf("failed to get RenovateProject for %s: %w", project.Name, err)
-		}
-		if err := controllerutil.SetControllerReference(&renovateProject, k8sJob, e.scheme); err != nil {
-			return fmt.Errorf("failed to set controller reference: %w", err)
-		}
-
-		_, err = crdManager.CreateJobWithGeneration(ctx, e.client, k8sJob, crdManager.JobSelector{
-			JobType:         crdManager.ExecutorJobType,
-			Namespace:       renovateJob.Namespace,
-			RenovateJobName: renovateJob.Name,
-			Project:         project.Name,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to create RenovateJob for project %s: %w", project.Name, err)
-		}
-
-		// Ownership failure leaves the secret behind until the next dispatch; not worth failing over.
-		if err := ownRedisURLSecret(ctx, e.client, renovateJob.Namespace, redisSecretName, k8sJob); err != nil {
-			log.FromContext(ctx).Error(err, "failed to own redis url secret", "job", k8sJob.Name)
-		}
-
-		metricStore.IncJobDispatched(ctx, renovateJob.Namespace, renovateJob.Name, "executor")
-
-		// Queue wait: time the project spent in Scheduled before this dispatch.
-		if !project.LastTransition.IsZero() {
-			metricStore.ObserveQueueWait(ctx, renovateJob.Namespace, renovateJob.Name, time.Since(project.LastTransition.Time).Seconds())
-		}
-
-		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			span.AddEvent("job.created", trace.WithAttributes(
-				semconv.K8SNamespaceName(renovateJob.Namespace),
-				semconv.K8SJobName(utils.ExecutorJobName(renovateJob, project.Name)),
-			))
-		}
-
-		if err := e.manager.UpdateProjectStatus(ctx, project.Name, jobId, &types.RenovateStatusUpdate{
-			Status: api.JobStatusRunning,
-		}); err != nil {
-			return err
-		}
-
 		globalRunning++
 		perJobRunning[key]++
 	}
 
+	for _, candidate := range ready {
+		if _, err := e.startRun(ctx, candidate, gitlabTokens.Prepared{}); err != nil {
+			return err
+		}
+	}
+
+	tokens := e.prepareTokens(ctx, needToken)
+	for i, candidate := range needToken {
+		if err := tokens[i].err; err != nil {
+			jobId := crdManager.RenovateJobIdentifier{Name: candidate.renovateJob.Name, Namespace: candidate.renovateJob.Namespace}
+			e.handleMintError(ctx, jobId, candidate.project.Name, err)
+			continue
+		}
+		created, err := e.startRun(ctx, candidate, tokens[i].Prepared)
+		if !created {
+			e.revokeUnused(ctx, needToken[i:i+1], tokens[i:i+1])
+		}
+		if err != nil {
+			e.revokeUnused(ctx, needToken[i+1:], tokens[i+1:])
+			return err
+		}
+	}
 	return nil
+}
+
+// startRun creates the Job of a picked project's run and moves the project to
+// Running. It reports whether it created the Job, also when it then fails, and
+// creates none for a project that is no longer queued.
+func (e *renovateExecutor) startRun(ctx context.Context, candidate scheduledCandidate, token gitlabTokens.Prepared) (created bool, err error) {
+	renovateJob := candidate.renovateJob
+	project := candidate.project
+	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
+
+	// Read again: while the run's token was created, it may have been cancelled
+	// or asked for with other options, such as a dry run.
+	var renovateProject api.RenovateProject
+	if err := e.client.Get(ctx, client.ObjectKey{
+		Name:      utils.RenovateProjectCRDName(renovateJob.Name, project.Name),
+		Namespace: renovateJob.Namespace,
+	}, &renovateProject); err != nil {
+		return false, fmt.Errorf("failed to get RenovateProject for %s: %w", project.Name, err)
+	}
+	if renovateProject.Status.Status != api.JobStatusScheduled {
+		return false, nil
+	}
+
+	redisSecret, err := createRedisURLSecret(ctx, e.client, renovateJob.Namespace, renovateJob.Name, project.Name, string(crdManager.ExecutorJobType))
+	if err != nil {
+		return false, fmt.Errorf("failed to create redis url secret: %w", err)
+	}
+	var redisSecretName string
+	if redisSecret != nil {
+		redisSecretName = redisSecret.Name
+	}
+
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	k8sJob := newRenovateJob(renovateJob, project.Name,
+		withCarrier(carrier),
+		withRedisSecret(redisSecretName),
+		withExecutionOptions(renovateProject.Status.ExecutionOptions),
+		withGitlabToken(token.SecretName, token.TokenID),
+	)
+
+	if err := controllerutil.SetControllerReference(&renovateProject, k8sJob, e.scheme); err != nil {
+		return false, fmt.Errorf("failed to set controller reference: %w", err)
+	}
+
+	_, err = crdManager.CreateJobWithGeneration(ctx, e.client, k8sJob, crdManager.JobSelector{
+		JobType:         crdManager.ExecutorJobType,
+		Namespace:       renovateJob.Namespace,
+		RenovateJobName: renovateJob.Name,
+		Project:         project.Name,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to create RenovateJob for project %s: %w", project.Name, err)
+	}
+
+	if e.gitlab != nil {
+		// A failed hand-over leaves the Secret with the RenovateProject; it is
+		// deleted when the token is revoked.
+		if err := e.gitlab.HandOver(ctx, token.SecretName, k8sJob); err != nil {
+			log.FromContext(ctx).Error(err, "failed to hand the token Secret to its Job", "job", k8sJob.Name)
+		}
+	}
+
+	// Ownership failure leaves the secret behind until the next dispatch; not worth failing over.
+	if err := ownRedisURLSecret(ctx, e.client, renovateJob.Namespace, redisSecretName, k8sJob); err != nil {
+		log.FromContext(ctx).Error(err, "failed to own redis url secret", "job", k8sJob.Name)
+	}
+
+	metricStore.IncJobDispatched(ctx, renovateJob.Namespace, renovateJob.Name, "executor")
+
+	// Queue wait: time the project spent in Scheduled before this dispatch.
+	if !project.LastTransition.IsZero() {
+		metricStore.ObserveQueueWait(ctx, renovateJob.Namespace, renovateJob.Name, time.Since(project.LastTransition.Time).Seconds())
+	}
+
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.AddEvent("job.created", trace.WithAttributes(
+			semconv.K8SNamespaceName(renovateJob.Namespace),
+			semconv.K8SJobName(utils.ExecutorJobName(renovateJob, project.Name)),
+		))
+	}
+
+	return true, e.manager.UpdateProjectStatus(ctx, project.Name, jobId, &types.RenovateStatusUpdate{
+		Status: api.JobStatusRunning,
+	})
 }

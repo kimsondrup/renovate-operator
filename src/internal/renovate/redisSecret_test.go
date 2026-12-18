@@ -181,6 +181,7 @@ func TestDispatchScheduledCreatesOwnedRedisSecret(t *testing.T) {
 			Name:      utils.RenovateProjectCRDName(renovateJob.Name, "org/b"),
 			Namespace: renovateJob.Namespace,
 		},
+		Status: api.RenovateProjectState{Status: api.JobStatusScheduled},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(projectCRD).Build()
 

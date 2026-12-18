@@ -6,6 +6,7 @@ import (
 	"fmt"
 	api "renovate-operator/api/v1alpha1"
 	"renovate-operator/config"
+	"renovate-operator/gitlabTokens"
 	crdManager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/podLogs"
 	"renovate-operator/internal/policy"
@@ -59,10 +60,13 @@ type discoveryAgent struct {
 	syncer    sync.Map // key: job.Fullname() → *sync.RWMutex
 	logReader podLogs.PodLogReader
 	policy    policy.Policy
+	gitlab    gitlabTokens.Minter
 }
 
-func NewDiscoveryAgent(scheme *runtime.Scheme, client client.Client, logger logr.Logger, manager crdManager.RenovateJobManager, lr podLogs.PodLogReader, p policy.Policy) DiscoveryAgent {
+func NewDiscoveryAgent(scheme *runtime.Scheme, client client.Client, logger logr.Logger, manager crdManager.RenovateJobManager, lr podLogs.PodLogReader, p policy.Policy, opts ...Option) DiscoveryAgent {
+	o := applyOptions(opts)
 	return &discoveryAgent{
+		gitlab:    o.gitlab,
 		client:    client,
 		logger:    logger,
 		scheme:    scheme,
@@ -115,6 +119,13 @@ func (e *discoveryAgent) ProcessDiscoveryJobResult(ctx context.Context, k8sJob *
 	}
 	if status == api.JobStatusRunning {
 		return nil
+	}
+
+	// The run is over: its token goes first.
+	if tokenID := tokenIDOf(k8sJob); e.gitlab != nil && tokenID != 0 {
+		if job, err := e.manager.GetRenovateJob(ctx, jobId.Name, jobId.Namespace); err == nil {
+			e.revokeFinished(ctx, job, tokenID)
+		}
 	}
 
 	if status == api.JobStatusFailed {
@@ -194,6 +205,11 @@ func (e *discoveryAgent) CreateDiscoveryJob(ctx context.Context, renovateJob api
 	if renovateJob.Spec.GetSuspend() {
 		return "", ErrRenovateJobSuspended
 	}
+	// Same reach again: a job whose runs get their own GitLab token cannot run
+	// before the operator can create one.
+	if gitlabTokens.Enabled(&renovateJob) && (e.gitlab == nil || !gitlabTokens.Ready(&renovateJob)) {
+		return "", fmt.Errorf("%w: its CredentialsReady condition is not True", gitlabTokens.ErrNotReady)
+	}
 
 	name := renovateJob.Fullname()
 	v, _ := e.syncer.LoadOrStore(name, &sync.RWMutex{})
@@ -219,8 +235,16 @@ func (e *discoveryAgent) CreateDiscoveryJob(ctx context.Context, renovateJob api
 		return "", nil
 	}
 
+	var token gitlabTokens.Prepared
+	if e.gitlab != nil && gitlabTokens.Enabled(&renovateJob) {
+		if token, err = e.gitlab.PrepareDiscovery(ctx, &renovateJob); err != nil {
+			return "", fmt.Errorf("failed to create the discovery run's GitLab token: %w", err)
+		}
+	}
+
 	redisSecret, err := createRedisURLSecret(ctx, e.client, renovateJob.Namespace, renovateJob.Name, "", string(crdManager.DiscoveryJobType))
 	if err != nil {
+		e.revokeFinished(ctx, &renovateJob, token.TokenID)
 		return "", fmt.Errorf("failed to create redis url secret: %w", err)
 	}
 	var redisSecretName string
@@ -230,7 +254,7 @@ func (e *discoveryAgent) CreateDiscoveryJob(ctx context.Context, renovateJob api
 
 	carrier := propagation.MapCarrier{}
 	otel.GetTextMapPropagator().Inject(ctx, carrier)
-	discoveryJob := newDiscoveryJob(&renovateJob, withCarrier(carrier), withRedisSecret(redisSecretName))
+	discoveryJob := newDiscoveryJob(&renovateJob, withCarrier(carrier), withRedisSecret(redisSecretName), withGitlabToken(token.SecretName, token.TokenID))
 	if options.TriggerAllProjects {
 		if discoveryJob.Annotations == nil {
 			discoveryJob.Annotations = make(map[string]string)
@@ -238,6 +262,7 @@ func (e *discoveryAgent) CreateDiscoveryJob(ctx context.Context, renovateJob api
 		discoveryJob.Annotations[api.ScheduleAfterDiscoveryAnnotationKey] = "true"
 	}
 	if err := controllerutil.SetControllerReference(&renovateJob, discoveryJob, e.scheme); err != nil {
+		e.revokeFinished(ctx, &renovateJob, token.TokenID)
 		return "", fmt.Errorf("failed to set controller reference: %w", err)
 	}
 
@@ -247,7 +272,13 @@ func (e *discoveryAgent) CreateDiscoveryJob(ctx context.Context, renovateJob api
 		RenovateJobName: renovateJob.Name,
 	})
 	if err != nil {
+		e.revokeFinished(ctx, &renovateJob, token.TokenID)
 		return "", fmt.Errorf("failed to create discovery job: %w", err)
+	}
+	if token.SecretName != "" {
+		if err := e.gitlab.HandOver(ctx, token.SecretName, discoveryJob); err != nil {
+			log.FromContext(ctx).Error(err, "failed to hand the token Secret to its Job", "job", discoveryJob.Name)
+		}
 	}
 
 	// Ownership failure leaves the secret behind until the next discovery; not worth failing over.

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	api "renovate-operator/api/v1alpha1"
+	"renovate-operator/gitlabTokens"
 	crdManager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/policy"
 	"renovate-operator/internal/renovate"
@@ -17,6 +19,7 @@ import (
 	"renovate-operator/internal/types"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -723,6 +726,219 @@ func TestReconcileCleansUpWebhooksOnDeletion(t *testing.T) {
 	err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "deleting", Namespace: "default"}, updated)
 	if err == nil && controllerutil.ContainsFinalizer(updated, api.FinalizerWebhookCleanup) {
 		t.Error("expected finalizer to be removed after cleanup")
+	}
+}
+
+// finalizeOnlyMinter answers Finalize; the reconciler calls nothing else of
+// the Minter for a RenovateJob being deleted.
+type finalizeOnlyMinter struct {
+	gitlabTokens.Minter
+	finalize func() error
+}
+
+func (m finalizeOnlyMinter) Finalize(context.Context, *api.RenovateJob, *api.RenovateJob) error {
+	return m.finalize()
+}
+
+// recordingMinter records the Minter calls the reconciler makes. It answers
+// Preflight, Sweep and Finalize; its other methods panic.
+type recordingMinter struct {
+	gitlabTokens.Minter
+	calls []string
+}
+
+func (m *recordingMinter) Preflight(context.Context, *api.RenovateJob, *api.RenovateJob) error {
+	m.calls = append(m.calls, "Preflight")
+	return nil
+}
+
+func (m *recordingMinter) Sweep(context.Context, *api.RenovateJob) error {
+	m.calls = append(m.calls, "Sweep")
+	return nil
+}
+
+func (m *recordingMinter) Finalize(context.Context, *api.RenovateJob, *api.RenovateJob) error {
+	m.calls = append(m.calls, "Finalize")
+	return nil
+}
+
+// Fails if a job that uses runTokens.gitlab is not held by the token
+// finalizer, its credentials checked and its finished runs' tokens revoked,
+// or if a job that never used them gets the finalizer or is finalized.
+func TestReconcileGitlabTokensHoldsAndSweepsAJobThatUsesThem(t *testing.T) {
+	uses := makeRenovateJob("tokens", "default", nil)
+	uses.Spec.RunTokens.Gitlab = &api.GitlabRunTokens{SecretName: "minter", TokenSecretKey: "token"}
+	cases := map[string]struct {
+		job            *api.RenovateJob
+		wantCalls      []string
+		wantFinalizers []string
+	}{
+		"uses them":       {uses, []string{"Preflight", "Sweep"}, []string{api.FinalizerGitlabTokenRevoke}},
+		"never used them": {makeRenovateJob("no-tokens", "default", nil), []string{"Preflight"}, nil},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			cl := buildFakeK8sClient(t, c.job)
+			key := k8stypes.NamespacedName{Name: c.job.Name, Namespace: c.job.Namespace}
+			job := &api.RenovateJob{}
+			if err := cl.Get(context.Background(), key, job); err != nil {
+				t.Fatal(err)
+			}
+			minter := &recordingMinter{}
+			reconciler := &RenovateJobReconciler{K8sClient: cl, Gitlab: minter}
+
+			reconciler.reconcileGitlabTokens(context.Background(), logr.Discard(), job, job)
+
+			if d := cmp.Diff(c.wantCalls, minter.calls); d != "" {
+				t.Errorf("Minter calls (-want +got):\n%s", d)
+			}
+			stored := &api.RenovateJob{}
+			if err := cl.Get(context.Background(), key, stored); err != nil {
+				t.Fatal(err)
+			}
+			if d := cmp.Diff(c.wantFinalizers, stored.Finalizers); d != "" {
+				t.Errorf("finalizers (-want +got):\n%s", d)
+			}
+		})
+	}
+}
+
+// Fails if a job that stopped using runTokens.gitlab is released by
+// anything but Finalize, which ends its tokens and removes the finalizer under
+// the lock that keeps runs from getting new tokens meanwhile.
+func TestReconcileReleasesAJobThatNoLongerUsesTokensThroughFinalize(t *testing.T) {
+	job := makeRenovateJob("no-tokens", "default", nil)
+	job.Finalizers = []string{api.FinalizerGitlabTokenRevoke}
+	cl := buildFakeK8sClient(t, job)
+	minter := &recordingMinter{}
+	reconciler := &RenovateJobReconciler{K8sClient: cl, Gitlab: minter}
+
+	reconciler.reconcileGitlabTokens(context.Background(), logr.Discard(), job, job)
+
+	if got := strings.Join(minter.calls, ", "); got != "Preflight, Finalize" {
+		t.Errorf("Minter calls %q, want \"Preflight, Finalize\"", got)
+	}
+	stored := &api.RenovateJob{}
+	if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "no-tokens", Namespace: "default"}, stored); err != nil {
+		t.Fatal(err)
+	}
+	if !controllerutil.ContainsFinalizer(stored, api.FinalizerGitlabTokenRevoke) {
+		t.Error("the reconciler removed the token finalizer itself; only Finalize may, under its lock")
+	}
+}
+
+// Fails if a refused RenovateJob that holds the token finalizer does not end
+// the tokens of its runs that are over, or all of them once it no longer uses
+// runTokens.gitlab, or if its credentials are checked or it is newly
+// held: a refused job runs nothing, but must still let go of its tokens and
+// projects. Without its effective spec, as with a dangling templateRef, its
+// token settings are unknown and the minter is left alone.
+func TestReconcileEndsTheTokensOfARefusedJob(t *testing.T) {
+	uses := &api.GitlabRunTokens{SecretName: "minter", TokenSecretKey: "token"}
+	held := []string{api.FinalizerGitlabTokenRevoke}
+	cases := map[string]struct {
+		tokens     *api.GitlabRunTokens
+		finalizers []string
+		// refuse refuses the job for another reason than its incomplete spec
+		refuse func(*api.RenovateJob, *fakeManager)
+		want   []string
+	}{
+		"uses them":           {tokens: uses, finalizers: held, want: []string{"Sweep"}},
+		"no longer uses them": {finalizers: held, want: []string{"Finalize"}},
+		"not held":            {tokens: uses},
+		"cluster templates disabled": {tokens: uses, finalizers: held, want: []string{"Sweep"},
+			refuse: func(job *api.RenovateJob, _ *fakeManager) {
+				job.Spec.TemplateRef = &api.RenovateJobTemplateRef{Kind: api.KindClusterRenovateJobTemplate, Name: "shared"}
+			}},
+		"dangling templateRef": {tokens: uses, finalizers: held,
+			refuse: func(_ *api.RenovateJob, mgr *fakeManager) {
+				mgr.resolveEffectiveFn = func(context.Context, *api.RenovateJob) (*api.RenovateJob, error) {
+					return nil, errors.New(`RenovateJobTemplate "shared" not found`)
+				}
+			}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Without an image, provider or parallelism, it is refused.
+			job := makeRenovateJob("refused", "default", nil)
+			job.Spec.RunTokens.Gitlab = c.tokens
+			job.Finalizers = c.finalizers
+			mgr := &fakeManager{}
+			if c.refuse != nil {
+				c.refuse(job, mgr)
+			}
+			cl := buildFakeK8sClient(t, job)
+			mgr.getFn = func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
+				current := &api.RenovateJob{}
+				if err := cl.Get(ctx, k8stypes.NamespacedName{Name: name, Namespace: namespace}, current); err != nil {
+					return nil, err
+				}
+				return current, nil
+			}
+			minter := &recordingMinter{}
+			reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: &fakeScheduler{}, Discovery: &fakeDiscovery{}, K8sClient: cl, GithubApp: &fakeGithubAppToken{}, Gitlab: minter}
+
+			if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{Name: "refused", Namespace: "default"}); err != nil {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+			if d := cmp.Diff(c.want, minter.calls); d != "" {
+				t.Errorf("Minter calls (-want +got):\n%s", d)
+			}
+			stored := &api.RenovateJob{}
+			if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "refused", Namespace: "default"}, stored); err != nil {
+				t.Fatal(err)
+			}
+			if d := cmp.Diff(c.finalizers, stored.Finalizers); d != "" {
+				t.Errorf("finalizers (-want +got):\n%s", d)
+			}
+		})
+	}
+}
+
+// Fails if a RenovateJob being deleted loses its token finalizer, or is not
+// retried, while Finalize has not revoked every token: soon while a run is
+// getting its token, later when revoking failed. Without the finalizer, the
+// tokens left would never be revoked.
+func TestReconcileKeepsTokenFinalizerUntilFinalizeIsDone(t *testing.T) {
+	cases := map[string]struct {
+		err  error
+		want ctrl.Result
+	}{
+		"a mint runs":     {gitlabTokens.ErrMintRunning, ctrl.Result{RequeueAfter: 5 * time.Second}},
+		"revoking failed": {errors.New("revoking token 1001 of team-a/app: 500 Internal Server Error"), ctrl.Result{RequeueAfter: 30 * time.Second}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			job := makeRenovateJob("deleting", "default", nil)
+			job.Finalizers = []string{api.FinalizerGitlabTokenRevoke}
+			now := metav1.Now()
+			job.DeletionTimestamp = &now
+			cl := buildFakeK8sClient(t, job)
+			mgr := &fakeManager{getFn: func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
+				current := &api.RenovateJob{}
+				if err := cl.Get(ctx, k8stypes.NamespacedName{Name: name, Namespace: namespace}, current); err != nil {
+					return nil, err
+				}
+				return current, nil
+			}}
+			minter := finalizeOnlyMinter{finalize: func() error { return c.err }}
+
+			reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: &fakeScheduler{}, Discovery: &fakeDiscovery{}, K8sClient: cl, GithubApp: &fakeGithubAppToken{}, Gitlab: minter}
+			result, err := reconciler.Reconcile(context.Background(), ctrl.Request{Name: "deleting", Namespace: "default"})
+			if err != nil {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+			if result != c.want {
+				t.Errorf("result = %+v, want %+v", result, c.want)
+			}
+			updated := &api.RenovateJob{}
+			if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "deleting", Namespace: "default"}, updated); err != nil {
+				t.Fatalf("failed to get job: %v", err)
+			}
+			if !controllerutil.ContainsFinalizer(updated, api.FinalizerGitlabTokenRevoke) {
+				t.Error("the token finalizer was removed before Finalize was done")
+			}
+		})
 	}
 }
 

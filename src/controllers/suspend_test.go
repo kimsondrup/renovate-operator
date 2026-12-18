@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	api "renovate-operator/api/v1alpha1"
+	"renovate-operator/gitlabTokens"
 	crdManager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/renovate"
 	"renovate-operator/internal/types"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -61,60 +63,69 @@ func TestReconcileSchedulesAgainOnceResumed(t *testing.T) {
 	}
 }
 
-// Triggers that only queue projects keep working while suspended; the discovery one,
-// which would start a Kubernetes Job, waits for the job to be resumed.
-func TestHandleAnnotationTriggers_DiscoveryHeldWhileSuspended(t *testing.T) {
-	projects := []crdManager.RenovateProjectStatus{
-		{Name: "org/a", Status: api.JobStatusCompleted},
-		{Name: "org/b", Status: api.JobStatusRunning},
-	}
-	var scheduled []string
-	mgr := &fakeManager{
-		updateProjectStatusBatchedFn: func(_ context.Context, fn func(crdManager.RenovateProjectStatus) bool, _ crdManager.RenovateJobIdentifier, status *types.RenovateStatusUpdate) error {
-			for _, p := range projects {
-				if fn(p) {
-					scheduled = append(scheduled, p.Name)
+// discoveryCannotStart are the errors of a discovery that cannot start yet,
+// by why it cannot.
+var discoveryCannotStart = map[string]error{
+	"suspended":           renovate.ErrRenovateJobSuspended,
+	"no GitLab token yet": fmt.Errorf("%w: its CredentialsReady condition is not True", gitlabTokens.ErrNotReady),
+}
+
+// Fails if a discovery trigger that comes while discovery cannot start, as
+// while the job is suspended or cannot get its GitLab token, is dropped or
+// logged as an error, or holds up the triggers that only queue projects: it
+// must wait until the job is resumed or can get its token.
+func TestHandleAnnotationTriggers_DiscoveryHeldWhileItCannotStart(t *testing.T) {
+	for name, cannotStart := range discoveryCannotStart {
+		t.Run(name, func(t *testing.T) {
+			projects := []crdManager.RenovateProjectStatus{
+				{Name: "org/a", Status: api.JobStatusCompleted},
+				{Name: "org/b", Status: api.JobStatusRunning},
+			}
+			var scheduled []string
+			mgr := &fakeManager{
+				updateProjectStatusBatchedFn: func(_ context.Context, fn func(crdManager.RenovateProjectStatus) bool, _ crdManager.RenovateJobIdentifier, status *types.RenovateStatusUpdate) error {
+					for _, p := range projects {
+						if fn(p) {
+							scheduled = append(scheduled, p.Name)
+						}
+					}
+					return nil
+				},
+			}
+			disc := &fakeDiscovery{
+				createDiscoveryJobFn: func(ctx context.Context, job api.RenovateJob) (string, error) {
+					return "", cannotStart
+				},
+			}
+
+			renovateJob := makeRenovateJob("test", "default", map[string]string{
+				api.TriggerDiscoveryAnnotationKey:   "true",
+				api.TriggerScheduleAllAnnotationKey: "true",
+			})
+			reconciler := &RenovateJobReconciler{
+				Discovery: disc,
+				Manager:   mgr,
+				K8sClient: buildFakeK8sClient(t, renovateJob),
+			}
+
+			var logged []string
+			logger := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{Verbosity: 1})
+
+			reconciler.handleAnnotationTriggers(context.Background(), logger, renovateJob, renovateJob)
+
+			// Holding the trigger is the expected outcome, not a failure to report.
+			for _, line := range logged {
+				if strings.Contains(line, `"error"=`) {
+					t.Errorf("expected no error to be logged, got %s", line)
 				}
 			}
-			return nil
-		},
-	}
-	disc := &fakeDiscovery{
-		createDiscoveryJobFn: func(ctx context.Context, job api.RenovateJob) (string, error) {
-			return "", renovate.ErrRenovateJobSuspended
-		},
-	}
-
-	renovateJob := makeRenovateJob("test", "default", map[string]string{
-		api.TriggerDiscoveryAnnotationKey:   "true",
-		api.TriggerScheduleAllAnnotationKey: "true",
-	})
-	renovateJob.Spec.Suspend = new(true)
-	reconciler := &RenovateJobReconciler{
-		Discovery: disc,
-		Manager:   mgr,
-		K8sClient: buildFakeK8sClient(t, renovateJob),
-	}
-
-	var logged []string
-	logger := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{Verbosity: 1})
-
-	reconciler.handleAnnotationTriggers(context.Background(), logger, renovateJob, renovateJob)
-
-	// Holding the trigger is the expected outcome, not a failure to report.
-	for _, line := range logged {
-		if strings.Contains(line, `"error"=`) {
-			t.Errorf("expected no error to be logged, got %s", line)
-		}
-	}
-	if len(scheduled) != 1 || scheduled[0] != "org/a" {
-		t.Errorf("expected org/a to be queued, got %v", scheduled)
-	}
-	if _, ok := renovateJob.Annotations[api.TriggerScheduleAllAnnotationKey]; ok {
-		t.Error("expected the schedule-all annotation to be removed after processing")
-	}
-	if renovateJob.Annotations[api.TriggerDiscoveryAnnotationKey] != "true" {
-		t.Error("expected the discovery annotation to be kept until the job is resumed")
+			if len(scheduled) != 1 || scheduled[0] != "org/a" {
+				t.Errorf("expected org/a to be queued, got %v", scheduled)
+			}
+			if d := cmp.Diff(map[string]string{api.TriggerDiscoveryAnnotationKey: "true"}, renovateJob.Annotations); d != "" {
+				t.Errorf("annotations, the discovery trigger kept and schedule-all removed (-want +got):\n%s", d)
+			}
+		})
 	}
 }
 
@@ -142,26 +153,32 @@ func TestReconcileRemovesScheduleOfAJobSuspendedByItsTemplate(t *testing.T) {
 	}
 }
 
-// A tick that was already due when the job got suspended does nothing, and says so,
-// so the scheduler counts it as skipped rather than as a success.
-func TestScheduledRunOfASuspendedJobIsSkipped(t *testing.T) {
-	mgr := &fakeManager{}
-	mgr.getFn = func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
-		return &api.RenovateJob{Name: name, Namespace: namespace}, nil
-	}
-	disc := &fakeDiscovery{
-		createDiscoveryJobFn: func(ctx context.Context, job api.RenovateJob) (string, error) {
-			return "", renovate.ErrRenovateJobSuspended
-		},
-	}
-	sched := &fakeScheduler{}
-	reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: sched, Discovery: disc}
-	renovateJob := &api.RenovateJob{Name: "test", Namespace: "default", Spec: api.RenovateJobSpec{Schedule: "*/1 * * * *"}}
+// Fails if a tick that was already due when discovery could no longer start,
+// as when the job got suspended or cannot get its GitLab token, returns
+// anything but scheduler.ErrSkipped: the scheduler would count it as a success
+// or an error.
+func TestScheduledRunThatCannotStartIsSkipped(t *testing.T) {
+	for name, cannotStart := range discoveryCannotStart {
+		t.Run(name, func(t *testing.T) {
+			mgr := &fakeManager{}
+			mgr.getFn = func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
+				return &api.RenovateJob{Name: name, Namespace: namespace}, nil
+			}
+			disc := &fakeDiscovery{
+				createDiscoveryJobFn: func(ctx context.Context, job api.RenovateJob) (string, error) {
+					return "", cannotStart
+				},
+			}
+			sched := &fakeScheduler{}
+			reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: sched, Discovery: disc}
+			renovateJob := &api.RenovateJob{Name: "test", Namespace: "default", Spec: api.RenovateJobSpec{Schedule: "*/1 * * * *"}}
 
-	createScheduler(logr.Discard(), renovateJob, reconciler)
+			createScheduler(logr.Discard(), renovateJob, reconciler)
 
-	if err := sched.storedFn(); !errors.Is(err, scheduler.ErrSkipped) {
-		t.Errorf("expected scheduler.ErrSkipped, got %v", err)
+			if err := sched.storedFn(); !errors.Is(err, scheduler.ErrSkipped) {
+				t.Errorf("expected scheduler.ErrSkipped, got %v", err)
+			}
+		})
 	}
 }
 

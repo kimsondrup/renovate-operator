@@ -27,6 +27,7 @@ import (
 	"renovate-operator/controllers"
 	gitProviderClientFactory "renovate-operator/gitProviderClients/factory"
 	"renovate-operator/github"
+	"renovate-operator/gitlabTokens"
 	"renovate-operator/health"
 	crdManager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/kvstore"
@@ -932,6 +933,11 @@ func main() {
 
 	jobMgr := crdManager.NewRenovateJobManager(mgr.GetClient(), gitProviderClientFactory, ctrl.Log.WithName("job-manager"), ls, podLogReader, guardRails)
 
+	gitlabMinter := gitlabTokens.NewMinter(mgr.GetClient(), mgr.GetAPIReader(), guardRails, gitlabTokens.ClientFactory(&http.Client{
+		Timeout:   15 * time.Second,
+		Transport: telemetry.WrapTransport(http.DefaultTransport),
+	}), ctrl.Log.WithName("gitlab-tokens"))
+
 	discovery := renovate.NewDiscoveryAgent(
 		mgr.GetScheme(),
 		mgr.GetClient(),
@@ -939,6 +945,7 @@ func main() {
 		jobMgr,
 		podLogReader,
 		guardRails,
+		renovate.WithGitlabTokens(gitlabMinter),
 	)
 
 	cronManager := scheduler.NewScheduler(ctrl.Log.WithName("scheduler"), health)
@@ -980,6 +987,7 @@ func main() {
 		ls,
 		podLogReader,
 		guardRails,
+		renovate.WithGitlabTokens(gitlabMinter),
 	)
 
 	githubAppToken := github.NewGitHubAppTokenCreatorWithLogger(mgr.GetClient(), ctrl.Log.WithName("github-app-token"), guardRails)
@@ -1008,6 +1016,7 @@ func main() {
 		Discovery:               discovery,
 		K8sClient:               mgr.GetClient(),
 		GithubApp:               githubAppToken,
+		Gitlab:                  gitlabMinter,
 		Policy:                  guardRails,
 		ClusterTemplatesEnabled: config.GetValue("CLUSTER_TEMPLATES_ENABLED") != "false",
 	}).SetupWithManager(mgr)
