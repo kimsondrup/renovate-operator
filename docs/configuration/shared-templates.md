@@ -94,8 +94,8 @@ the job is refused (see below).
 
 ## References inside a template
 
-`secretRef`, `githubAppReference` and `webhook.*.secretRef` carried by a template
-resolve in the **consuming job's namespace**. A `ClusterRenovateJobTemplate` that
+`secretRef`, `githubAppReference`, `runTokens.gitlab` and `webhook.*.secretRef`
+carried by a template resolve in the **consuming job's namespace**. A `ClusterRenovateJobTemplate` that
 names `secretRef: renovate-secret` therefore expects a Secret of that name to
 exist in each job's namespace. The operator's policy checks (secret opt-in via the
 `allow-ref` label, allowed hosts) apply to the effective job exactly as if the

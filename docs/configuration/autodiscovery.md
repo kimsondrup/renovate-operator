@@ -87,7 +87,9 @@ spec:
 Requirements:
 - `secretRef` must be set and the referenced secret must contain a platform API token
   (one of: `RENOVATE_TOKEN`, `GITHUB_COM_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_TOKEN`,
-  `GITEA_TOKEN`, or `FORGEJO_TOKEN`).
+  `GITEA_TOKEN`, or `FORGEJO_TOKEN`). With
+  [`runTokens.gitlab`](../platforms/gitlab-fine-grained-tokens.md), the minting token is
+  used instead.
 - `provider` must be configured with a supported platform.
 
 Supported platforms:

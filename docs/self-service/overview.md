@@ -185,8 +185,9 @@ roleRef:
 Users then create a `RenovateJob` in their own namespace just like the operator's admins do. With
 the policy engine enabled (it is off by default), `spec.provider.endpoint` and
 `spec.webhook.baseUrl` are checked against the operator's allowed hosts, and secrets named by
-`spec.webhook.sync.secretRef`, `spec.webhook.authentication.secretRef` or `spec.githubAppReference`
-must opt in, so a user cannot point Renovate at an arbitrary host or read arbitrary secret keys.
+`spec.webhook.sync.secretRef`, `spec.webhook.authentication.secretRef`, `spec.githubAppReference`
+or `spec.runTokens.gitlab` must opt in, so a user cannot point Renovate at an arbitrary
+host or read arbitrary secret keys.
 The chart hands out write access by default, so on a cluster shared by teams enable the policy
 engine; [Security](../security/security.md#1-restrict-who-can-write-renovatejobs) lists what write
 access reaches either way.

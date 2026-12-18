@@ -16,6 +16,7 @@ the built-in `edit` or `admin` role in a namespace has it on both kinds there
 | `renovate-operator.mogenius.com/discovery`    | `"true"`                | Starts a discovery run to refresh the project list  |
 | `renovate-operator.mogenius.com/schedule-all` | `"true"`                | Sets all non-running projects to `Scheduled`        |
 | `renovate-operator.mogenius.com/schedule`     | `"org/repo1,org/repo2"` | Sets the listed non-running projects to `Scheduled` |
+| `renovate-operator.mogenius.com/gitlab-resolve` | `"true"`              | Looks up the GitLab IDs of the groups and projects named in [`runTokens.gitlab`](../platforms/gitlab-fine-grained-tokens.md#status) again |
 
 Multiple triggers can be set simultaneously on a `RenovateJob` — the operator processes all of them in a single reconcile.
 
@@ -94,7 +95,7 @@ The annotation is managed entirely by the operator — do not set or edit it you
 
 ## Combining triggers
 
-All three can be set at once. The operator handles them in this order: discovery → schedule-all → schedule.
+All of them can be set at once. The operator handles discovery, schedule-all and schedule in that order.
 
 ```sh
 kubectl annotate renovatejob <name> -n <namespace> \

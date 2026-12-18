@@ -404,10 +404,10 @@ policy:
     - codeberg.org
   # -- require a secret to opt in before a RenovateJob may have the operator read it at a
   # -- caller-chosen key. Applies to spec.webhook.sync.secretRef,
-  # -- spec.webhook.authentication.secretRef and spec.githubAppReference, all of which name
-  # -- both a secret and the key(s) to read. Without an opt-in, anyone who can edit a
-  # -- RenovateJob could have the operator read any value in the namespace using its own
-  # -- credentials. Opt a secret in by labelling it:
+  # -- spec.webhook.authentication.secretRef, spec.githubAppReference and
+  # -- spec.runTokens.gitlab, all of which name both a secret and the key(s) to read.
+  # -- Without an opt-in, anyone who can edit a RenovateJob could have the operator read any
+  # -- value in the namespace using its own credentials. Opt a secret in by labelling it:
   # --   renovate-operator.mogenius.com/allow-ref: "true"
   # -- spec.secretRef is unaffected: it is only ever read at Renovate's own well-known token
   # -- key names, so it is not an arbitrary-key reference.

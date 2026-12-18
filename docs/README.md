@@ -14,6 +14,7 @@ Platform-specific credential and provider setup.
 | [GitHub — App (Every Installation)](./platforms/github-app-installation-set.md) | One RenovateJob per installation of a GitHub App |
 | [GitHub — App Setup](./platforms/github-app-setup.md)     | Creating a GitHub App                                              |
 | [GitLab](./platforms/gitlab.md)                           | PAT-based setup                                                    |
+| [GitLab — Fine-grained Tokens](./platforms/gitlab-fine-grained-tokens.md) | A short-lived token per run that can only change the project it renovates |
 | [Other platforms](./platforms/generic.md)                 | Azure DevOps, Bitbucket, Gitea, Forgejo, and others via `extraEnv` |
 
 ## Configuration

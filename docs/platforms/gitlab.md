@@ -1,5 +1,7 @@
 # GitLab using PAT
 
+Want each Renovate run to get its own short-lived token that can only change the project it renovates? See [GitLab — Fine-grained Tokens](./gitlab-fine-grained-tokens.md).
+
 ```yaml
 apiVersion: renovate-operator.mogenius.com/v1alpha1
 kind: RenovateJob

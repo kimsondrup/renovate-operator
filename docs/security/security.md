@@ -21,9 +21,9 @@ including a compromised CI token that commits to a GitOps repository.
 
 | # | Vector | Spec field | What it yields |
 |---|---|---|---|
-| 1 | **Platform token exfiltration** | `spec.provider.endpoint` | the job's Renovate token (usually org-wide repository write) is sent as an `Authorization` header to a host of their choosing on the operator's first API call |
+| 1 | **Platform token exfiltration** | `spec.provider.endpoint` | the job's Renovate token (usually org-wide repository write) is sent as an `Authorization` header to a host of their choosing on the operator's first API call. With `spec.runTokens.gitlab`, the GitLab minting token is sent there on every reconcile, without the writer reading its Secret |
 | 2 | **Persistent event and token exfiltration** | `spec.webhook.baseUrl` | written onto **your repositories'** webhooks as the delivery URL. The platform then posts every repository event there, and on GitLab, Gitea and Forgejo the webhook auth token too, in cleartext. It keeps working after the RenovateJob is fixed or deleted |
-| 3 | **Arbitrary secret read** | `spec.webhook.sync.secretRef`, `spec.webhook.authentication.secretRef`, `spec.githubAppReference` | these name a secret **and a key**, and the operator reads them with its own credentials, so any value in the namespace, not just the ones the writer could read. Combine with 1 and it leaves the cluster |
+| 3 | **Arbitrary secret read** | `spec.webhook.sync.secretRef`, `spec.webhook.authentication.secretRef`, `spec.githubAppReference`, `spec.runTokens.gitlab` | these name a secret **and a key**, and the operator reads them with its own credentials, so any value in the namespace, not just the ones the writer could read. Combine with 1 and it leaves the cluster |
 | 4 | **ServiceAccount impersonation** | `spec.serviceAccount.name` | runs the Renovate pod as any ServiceAccount in the namespace. In the operator's own namespace that includes the operator's, which can read secrets cluster-wide |
 | 5 | **Node escape** | `spec.extraVolumes[*].hostPath`, `securityContext.privileged`, `allowPrivilegeEscalation`, `spec.initContainers[*].securityContext.{privileged,allowPrivilegeEscalation}` | the node filesystem, and with it kubelet credentials and every secret on that node |
 | 6 | **Arbitrary code execution** | `spec.image`, `spec.initContainers[*].image`, `spec.extraEnv`, `spec.renovateConfig` | any image. Note that pinning the image does not close this: the official Renovate image is a Node runtime, `spec.renovateConfig` supplies an executable JavaScript config file as a first-class field, and `RENOVATE_CONFIG_FILE` in `spec.extraEnv` can point at one from any mounted volume |
@@ -344,13 +344,14 @@ reading with its own cluster credentials, an unconstrained reference of that sha
 can edit a RenovateJob resolve any value in the namespace (a database password, a cloud
 credential) regardless of what they themselves are allowed to read.
 
-Three fields are arbitrary-key references:
+Four fields are arbitrary-key references:
 
 | Spec field | Keys it names |
 |---|---|
 | `spec.webhook.sync.secretRef` | `key` (the platform token used for webhook management) |
 | `spec.webhook.authentication.secretRef` | `key` (the webhook authentication token) |
 | `spec.githubAppReference` | `appIdSecretKey`, `installationIdSecretKey`, `pemSecretKey` |
+| `spec.runTokens.gitlab` | `tokenSecretKey` (the GitLab minting token) |
 
 A secret targeted by any of them must opt in:
 
