@@ -33,6 +33,9 @@ var ownedKeys = map[string]string{
 	"TokenExpiresAtAnnotationKey":           TokenExpiresAtAnnotationKey,
 	"RenovateConfigMapAnnotationKey":        RenovateConfigMapAnnotationKey,
 	"FinalizerWebhookCleanup":               FinalizerWebhookCleanup,
+	"FinalizerGitlabTokenRevoke":            FinalizerGitlabTokenRevoke,
+	"RunTokenIDAnnotationKey":               RunTokenIDAnnotationKey,
+	"TriggerGitlabResolveAnnotationKey":     TriggerGitlabResolveAnnotationKey,
 }
 
 func TestOwnedKeysAreGroupQualifiedAndValid(t *testing.T) {

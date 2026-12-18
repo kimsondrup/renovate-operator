@@ -100,6 +100,10 @@ type RenovateProjectState struct {
 	PRActivity           *PRActivity               `json:"prActivity,omitempty"`
 	LogIssues            *LogIssues                `json:"logIssues,omitempty"`
 	ExecutionOptions     *RenovateExecutionOptions `json:"executionOptions,omitempty"`
+	// The GitLab token the operator created for the latest run, with exactly the
+	// scopes it was given. Only with the RenovateJob's runTokens.gitlab.
+	// +optional
+	ExecutorToken *GitlabIssuedToken `json:"executorToken,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -171,6 +175,7 @@ func (in *RenovateProject) DeepCopyInto(out *RenovateProject) {
 		out.Status.ExecutionOptions = new(RenovateExecutionOptions)
 		*out.Status.ExecutionOptions = *in.Status.ExecutionOptions
 	}
+	out.Status.ExecutorToken = in.Status.ExecutorToken.DeepCopy()
 }
 
 func (in *RenovateProjectList) DeepCopyObject() runtime.Object {

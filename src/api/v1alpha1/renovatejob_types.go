@@ -15,6 +15,7 @@ import (
 
 // RenovateJobSpec defines the desired state of RenovateJob
 // +kubebuilder:validation:XValidation:rule="!has(self.githubAppReference) || !has(self.provider) || self.provider.name.lowerAscii() == 'github'",message="githubAppReference requires provider.name github"
+// +kubebuilder:validation:XValidation:rule="!has(self.runTokens) || !has(self.runTokens.gitlab) || !has(self.provider) || self.provider.name.lowerAscii() == 'gitlab'",message="runTokens.gitlab requires provider.name gitlab"
 type RenovateJobSpec struct {
 	// TemplateRef inherits shared configuration from a RenovateJobTemplate (in the
 	// same namespace) or a cluster-scoped ClusterRenovateJobTemplate. Fields set on
@@ -126,6 +127,11 @@ type RenovateJobSpec struct {
 	// Reference to a Github App for authentication, this will automatically mount a secret with
 	// RENOVATE_TOKEN
 	GithubAppReference *GithubAppReference `json:"githubAppReference,omitempty"`
+	// Have the operator create a short-lived token for every Renovate run and
+	// revoke it when the run ends, instead of giving every run the same token.
+	// Set the key of the platform in provider.name.
+	// +optional
+	RunTokens RunTokens `json:"runTokens,omitzero"`
 	// RuntimeClassName for the resulting pod, used to select a non-default container runtime
 	// +optional
 	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
@@ -278,8 +284,9 @@ type RenovateWebhookSync struct {
 	Enabled bool `json:"enabled"`
 	// Optional reference to a secret key holding the platform token used for
 	// webhook management. When not set, the job's platform token
-	// (spec.secretRef or spec.githubAppReference) is used. If key is empty,
-	// the common Renovate token key names are tried.
+	// (spec.secretRef or spec.githubAppReference) is used. Required with
+	// spec.runTokens.gitlab. If key is empty, the common Renovate token
+	// key names are tried.
 	// +optional
 	SecretRef *RenovateSecretKeyReference `json:"secretRef,omitempty"`
 }
@@ -332,10 +339,19 @@ type RenovateJobStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
+	// What the operator knows about the GitLab minting token and the tokens it
+	// created, when spec.runTokens.gitlab is set.
+	// +optional
+	RunTokens RunTokensStatus `json:"runTokens,omitzero"`
 }
 
 // ConditionAccepted reports whether the RenovateJob passes the operator's policy.
 const ConditionAccepted = "Accepted"
+
+// ConditionCredentialsReady reports whether the operator can create the tokens
+// the RenovateJob's runs need. Only set with spec.runTokens.gitlab;
+// no run starts while it is not True.
+const ConditionCredentialsReady = "CredentialsReady"
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
@@ -344,6 +360,8 @@ const ConditionAccepted = "Accepted"
 // +kubebuilder:printcolumn:name="Provider",type=string,JSONPath=`.spec.provider.name`
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
 // +kubebuilder:printcolumn:name="Reason",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
+// +kubebuilder:printcolumn:name="Credentials",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="CredentialsReady")].status`
+// +kubebuilder:printcolumn:name="Minting Token Expires",type=string,priority=1,JSONPath=`.status.runTokens.gitlab.mintingToken.expiresAt`
 type RenovateJob struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -559,6 +577,7 @@ func (in *RenovateJobSpec) DeepCopyInto(out *RenovateJobSpec) {
 		out.GithubAppReference = new(GithubAppReference)
 		*out.GithubAppReference = *in.GithubAppReference
 	}
+	out.RunTokens.Gitlab = in.RunTokens.Gitlab.DeepCopy()
 	if in.RuntimeClassName != nil {
 		out.RuntimeClassName = new(string)
 		*out.RuntimeClassName = *in.RuntimeClassName
@@ -584,6 +603,7 @@ func (in *RenovateJobStatus) DeepCopyInto(out *RenovateJobStatus) {
 			in.Conditions[i].DeepCopyInto(&out.Conditions[i])
 		}
 	}
+	out.RunTokens.Gitlab = in.RunTokens.Gitlab.DeepCopy()
 }
 
 // DeepCopyInto deep copies a RenovateJob into out.

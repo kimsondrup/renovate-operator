@@ -5116,6 +5116,88 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              runTokens:
+                description: |-
+                  Have the operator create a short-lived token for every Renovate run and
+                  revoke it when the run ends, instead of giving every run the same token.
+                  Set the key of the platform in provider.name.
+                minProperties: 1
+                properties:
+                  gitlab:
+                    description: |-
+                      GitLab fine-grained personal access tokens. Each executor run's token can
+                      change only the project that run renovates.
+                    properties:
+                      read:
+                        description: |-
+                          Where the runs' tokens may read outside the project a run renovates,
+                          for example shared presets. Unset: everywhere the minting token reaches.
+                          Set but empty (read: {}): nowhere else.
+                        properties:
+                          groups:
+                            description: |-
+                              Groups the runs' tokens may read, each with its subgroups and their
+                              projects: full paths or IDs.
+                            items:
+                              description: |-
+                                GitlabRef names a GitLab group or project the way GitLab's own API reads an
+                                :id: a number, or a string of only digits, is the ID; any other string is the
+                                full path, such as team-a/app-node. Each one is looked up once and its ID
+                                cached in status.
+                              x-kubernetes-int-or-string: true
+                            maxItems: 100
+                            type: array
+                          projects:
+                            description: 'Projects the runs'' tokens may read: full
+                              paths or IDs.'
+                            items:
+                              description: |-
+                                GitlabRef names a GitLab group or project the way GitLab's own API reads an
+                                :id: a number, or a string of only digits, is the ID; any other string is the
+                                full path, such as team-a/app-node. Each one is looked up once and its ID
+                                cached in status.
+                              x-kubernetes-int-or-string: true
+                            maxItems: 100
+                            type: array
+                        type: object
+                      renovatedProject:
+                        description: |-
+                          What each executor token may do on the project its run renovates, on top
+                          of what Renovate always needs there.
+                        properties:
+                          additionalPermissions:
+                            description: |-
+                              GitLab permission names added to the built-in set on the renovated
+                              project, for example merge_merge_request for automerge.
+                            items:
+                              maxLength: 128
+                              minLength: 1
+                              pattern: ^[a-z][a-z0-9_]*$
+                              type: string
+                            maxItems: 64
+                            type: array
+                        type: object
+                      secretName:
+                        description: |-
+                          Name of a Secret in the RenovateJob's namespace holding the minting
+                          token: a token of the bot user that the operator creates and revokes the
+                          runs' tokens with. A legacy token needs the api scope; a fine-grained
+                          token needs every permission the runs get, plus create_, read_ and
+                          revoke_personal_access_token on the bot's account. It is never mounted
+                          into a Renovate pod.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      tokenSecretKey:
+                        description: Key in that Secret holding the minting token.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - secretName
+                    - tokenSecretKey
+                    type: object
+                type: object
               runtimeClassName:
                 description: RuntimeClassName for the resulting pod, used to select
                   a non-default container runtime
@@ -6143,8 +6225,9 @@ spec:
                         description: |-
                           Optional reference to a secret key holding the platform token used for
                           webhook management. When not set, the job's platform token
-                          (spec.secretRef or spec.githubAppReference) is used. If key is empty,
-                          the common Renovate token key names are tried.
+                          (spec.secretRef or spec.githubAppReference) is used. Required with
+                          spec.runTokens.gitlab. If key is empty, the common Renovate token
+                          key names are tried.
                         properties:
                           key:
                             type: string
@@ -6201,6 +6284,9 @@ spec:
             - message: githubAppReference requires provider.name github
               rule: '!has(self.githubAppReference) || !has(self.provider) || self.provider.name.lowerAscii()
                 == ''github'''
+            - message: runTokens.gitlab requires provider.name gitlab
+              rule: '!has(self.runTokens) || !has(self.runTokens.gitlab) || !has(self.provider)
+                || self.provider.name.lowerAscii() == ''gitlab'''
         type: object
     served: true
     storage: true

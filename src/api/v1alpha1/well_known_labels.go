@@ -47,8 +47,15 @@ const (
 	// LabelValueComponentGitHubAppHostRules marks the generated Secret holding
 	// the shared hostRules of a GitHubAppInstallationSet.
 	LabelValueComponentGitHubAppHostRules = "github-app-host-rules"
+	// LabelValueComponentGitlabToken marks the generated Secret holding the
+	// GitLab token of one Renovate run.
+	LabelValueComponentGitlabToken = "gitlab-token"
 )
 
 // FinalizerWebhookCleanup marks RenovateJobs whose synced webhooks must be
 // removed from their repositories before the resource disappears.
 const FinalizerWebhookCleanup = GroupName + "/webhook-cleanup"
+
+// FinalizerGitlabTokenRevoke holds a RenovateJob or RenovateProject until the
+// GitLab tokens the operator created for its runs are revoked.
+const FinalizerGitlabTokenRevoke = GroupName + "/gitlab-token-revoke"

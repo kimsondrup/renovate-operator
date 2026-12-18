@@ -31,6 +31,14 @@ spec:
       name: Reason
       priority: 1
       type: string
+    - jsonPath: .status.conditions[?(@.type=="CredentialsReady")].status
+      name: Credentials
+      priority: 1
+      type: string
+    - jsonPath: .status.runTokens.gitlab.mintingToken.expiresAt
+      name: Minting Token Expires
+      priority: 1
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -5126,6 +5134,88 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              runTokens:
+                description: |-
+                  Have the operator create a short-lived token for every Renovate run and
+                  revoke it when the run ends, instead of giving every run the same token.
+                  Set the key of the platform in provider.name.
+                minProperties: 1
+                properties:
+                  gitlab:
+                    description: |-
+                      GitLab fine-grained personal access tokens. Each executor run's token can
+                      change only the project that run renovates.
+                    properties:
+                      read:
+                        description: |-
+                          Where the runs' tokens may read outside the project a run renovates,
+                          for example shared presets. Unset: everywhere the minting token reaches.
+                          Set but empty (read: {}): nowhere else.
+                        properties:
+                          groups:
+                            description: |-
+                              Groups the runs' tokens may read, each with its subgroups and their
+                              projects: full paths or IDs.
+                            items:
+                              description: |-
+                                GitlabRef names a GitLab group or project the way GitLab's own API reads an
+                                :id: a number, or a string of only digits, is the ID; any other string is the
+                                full path, such as team-a/app-node. Each one is looked up once and its ID
+                                cached in status.
+                              x-kubernetes-int-or-string: true
+                            maxItems: 100
+                            type: array
+                          projects:
+                            description: 'Projects the runs'' tokens may read: full
+                              paths or IDs.'
+                            items:
+                              description: |-
+                                GitlabRef names a GitLab group or project the way GitLab's own API reads an
+                                :id: a number, or a string of only digits, is the ID; any other string is the
+                                full path, such as team-a/app-node. Each one is looked up once and its ID
+                                cached in status.
+                              x-kubernetes-int-or-string: true
+                            maxItems: 100
+                            type: array
+                        type: object
+                      renovatedProject:
+                        description: |-
+                          What each executor token may do on the project its run renovates, on top
+                          of what Renovate always needs there.
+                        properties:
+                          additionalPermissions:
+                            description: |-
+                              GitLab permission names added to the built-in set on the renovated
+                              project, for example merge_merge_request for automerge.
+                            items:
+                              maxLength: 128
+                              minLength: 1
+                              pattern: ^[a-z][a-z0-9_]*$
+                              type: string
+                            maxItems: 64
+                            type: array
+                        type: object
+                      secretName:
+                        description: |-
+                          Name of a Secret in the RenovateJob's namespace holding the minting
+                          token: a token of the bot user that the operator creates and revokes the
+                          runs' tokens with. A legacy token needs the api scope; a fine-grained
+                          token needs every permission the runs get, plus create_, read_ and
+                          revoke_personal_access_token on the bot's account. It is never mounted
+                          into a Renovate pod.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      tokenSecretKey:
+                        description: Key in that Secret holding the minting token.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - secretName
+                    - tokenSecretKey
+                    type: object
+                type: object
               runtimeClassName:
                 description: RuntimeClassName for the resulting pod, used to select
                   a non-default container runtime
@@ -6153,8 +6243,9 @@ spec:
                         description: |-
                           Optional reference to a secret key holding the platform token used for
                           webhook management. When not set, the job's platform token
-                          (spec.secretRef or spec.githubAppReference) is used. If key is empty,
-                          the common Renovate token key names are tried.
+                          (spec.secretRef or spec.githubAppReference) is used. Required with
+                          spec.runTokens.gitlab. If key is empty, the common Renovate token
+                          key names are tried.
                         properties:
                           key:
                             type: string
@@ -6211,6 +6302,9 @@ spec:
             - message: githubAppReference requires provider.name github
               rule: '!has(self.githubAppReference) || !has(self.provider) || self.provider.name.lowerAscii()
                 == ''github'''
+            - message: runTokens.gitlab requires provider.name gitlab
+              rule: '!has(self.runTokens) || !has(self.runTokens.gitlab) || !has(self.provider)
+                || self.provider.name.lowerAscii() == ''gitlab'''
           status:
             description: RenovateJobStatus defines the observed state of RenovateJob
             properties:
@@ -6277,6 +6371,145 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              runTokens:
+                description: |-
+                  What the operator knows about the GitLab minting token and the tokens it
+                  created, when spec.runTokens.gitlab is set.
+                properties:
+                  gitlab:
+                    description: |-
+                      GitlabRunTokensStatus is what the operator knows about the minting
+                      token and the tokens it created for the RenovateJob.
+                    properties:
+                      discoveryToken:
+                        description: The token of the latest discovery run.
+                        properties:
+                          abandonedAt:
+                            description: |-
+                              When the operator gave up revoking the token, which expires on its own
+                              at expiresAt: GitLab does not let the current minting token revoke it,
+                              as it belongs to another GitLab user, or the RenovateJob no longer has a
+                              usable minting token.
+                            format: date-time
+                            type: string
+                          error:
+                            description: 'On a RenovateProject: why the latest run
+                              did not get a token.'
+                            type: string
+                          expiresAt:
+                            description: The date GitLab expires the token.
+                            type: string
+                          id:
+                            description: |-
+                              GitLab's ID of the token. Zero on a RenovateProject whose latest run
+                              did not get a token.
+                            format: int64
+                            type: integer
+                          mintedAt:
+                            description: When the token was created, or when creating
+                              it failed.
+                            format: date-time
+                            type: string
+                          revokedAt:
+                            description: |-
+                              When the operator revoked the token, or found it already gone or
+                              expired.
+                            format: date-time
+                            type: string
+                          scopes:
+                            description: The granular_scopes the token was created
+                              with, as sent to GitLab.
+                            items:
+                              description: GitlabSentScope is one granular_scopes
+                                entry as sent to GitLab, with IDs.
+                              properties:
+                                access:
+                                  description: GitLab's access.
+                                  type: string
+                                groupIds:
+                                  description: GitLab's group_ids.
+                                  items:
+                                    format: int64
+                                    type: integer
+                                  type: array
+                                permissions:
+                                  description: GitLab permission names.
+                                  items:
+                                    type: string
+                                  type: array
+                                projectIds:
+                                  description: GitLab's project_ids.
+                                  items:
+                                    format: int64
+                                    type: integer
+                                  type: array
+                              required:
+                              - access
+                              - permissions
+                              type: object
+                            type: array
+                        type: object
+                      mintingToken:
+                        description: The minting token, as GitLab describes it.
+                        properties:
+                          expiresAt:
+                            description: |-
+                              The date the token expires, as GitLab reports it. Empty when it never
+                              expires.
+                            type: string
+                          id:
+                            description: |-
+                              GitLab's ID of the token. A different ID means the Secret now holds
+                              another token.
+                            format: int64
+                            type: integer
+                          name:
+                            description: The token's name in GitLab.
+                            type: string
+                          userId:
+                            description: GitLab's ID of the bot user the token belongs
+                              to.
+                            format: int64
+                            type: integer
+                        required:
+                        - id
+                        - userId
+                        type: object
+                      resolved:
+                        description: |-
+                          IDs of the groups and projects the spec names. Cleared and looked up
+                          again when the RenovateJob gets the
+                          renovate-operator.mogenius.com/gitlab-resolve annotation.
+                        properties:
+                          endpoint:
+                            description: The GitLab API endpoint the IDs belong to.
+                            type: string
+                          groups:
+                            additionalProperties:
+                              format: int64
+                              type: integer
+                            description: As written in the spec, full path or ID,
+                              to ID.
+                            type: object
+                          mintingTokenId:
+                            description: |-
+                              The minting token the IDs were looked up with. A different token makes
+                              the cache stale, and it is rebuilt.
+                            format: int64
+                            type: integer
+                          projects:
+                            additionalProperties:
+                              format: int64
+                              type: integer
+                            description: As written in the spec, full path or ID,
+                              to ID.
+                            type: object
+                        required:
+                        - endpoint
+                        - mintingTokenId
+                        type: object
+                    type: object
+                type: object
             type: object
         type: object
     served: true

@@ -87,6 +87,75 @@ spec:
                     description: If true, the renovate job will be executed with RENOVATE_DRY_RUN=full
                     type: boolean
                 type: object
+              executorToken:
+                description: |-
+                  The GitLab token the operator created for the latest run, with exactly the
+                  scopes it was given. Only with the RenovateJob's runTokens.gitlab.
+                properties:
+                  abandonedAt:
+                    description: |-
+                      When the operator gave up revoking the token, which expires on its own
+                      at expiresAt: GitLab does not let the current minting token revoke it,
+                      as it belongs to another GitLab user, or the RenovateJob no longer has a
+                      usable minting token.
+                    format: date-time
+                    type: string
+                  error:
+                    description: 'On a RenovateProject: why the latest run did not
+                      get a token.'
+                    type: string
+                  expiresAt:
+                    description: The date GitLab expires the token.
+                    type: string
+                  id:
+                    description: |-
+                      GitLab's ID of the token. Zero on a RenovateProject whose latest run
+                      did not get a token.
+                    format: int64
+                    type: integer
+                  mintedAt:
+                    description: When the token was created, or when creating it failed.
+                    format: date-time
+                    type: string
+                  revokedAt:
+                    description: |-
+                      When the operator revoked the token, or found it already gone or
+                      expired.
+                    format: date-time
+                    type: string
+                  scopes:
+                    description: The granular_scopes the token was created with, as
+                      sent to GitLab.
+                    items:
+                      description: GitlabSentScope is one granular_scopes entry as
+                        sent to GitLab, with IDs.
+                      properties:
+                        access:
+                          description: GitLab's access.
+                          type: string
+                        groupIds:
+                          description: GitLab's group_ids.
+                          items:
+                            format: int64
+                            type: integer
+                          type: array
+                        permissions:
+                          description: GitLab permission names.
+                          items:
+                            type: string
+                          type: array
+                        projectIds:
+                          description: GitLab's project_ids.
+                          items:
+                            format: int64
+                            type: integer
+                          type: array
+                      required:
+                      - access
+                      - permissions
+                      type: object
+                    type: array
+                type: object
               lastTransition:
                 description: LastTransition records when the project most recently
                   changed state.

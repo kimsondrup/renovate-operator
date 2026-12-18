@@ -51,6 +51,11 @@ const (
 // derived from the token. Managed by the operator; it is not a user trigger.
 const WebhookAuthSecretVersionAnnotationKey = GroupName + "/webhook-auth-secret-version"
 
+// RediscoveredAnnotationKey marks a RenovateProject being deleted whose
+// repository discovery has found again, so it is created anew once its
+// finalizer lets it go. Managed by the operator; it is not a user trigger.
+const RediscoveredAnnotationKey = GroupName + "/rediscovered"
+
 // TokenExpiresAtAnnotationKey records an RFC3339 expiry on a Secret holding a
 // generated GitHub App token, so it can be renewed before it lapses.
 const TokenExpiresAtAnnotationKey = GroupName + "/token-expires-at"
@@ -75,3 +80,13 @@ const SharedInstallationsAnnotationKey = GroupName + "/shared-installations"
 // installations whose token failed to mint, in the format of
 // SharedInstallationsAnnotationKey, so every reconcile retries them.
 const UnsharedInstallationsAnnotationKey = GroupName + "/unshared-installations"
+
+// RunTokenIDAnnotationKey records on a run's Job which token it runs with
+// (spec.runTokens), so the end of the run revokes exactly that token.
+const RunTokenIDAnnotationKey = GroupName + "/run-token-id"
+
+// TriggerGitlabResolveAnnotationKey makes the operator forget the cached IDs
+// of the groups and projects a RenovateJob's runTokens.gitlab names, so
+// they are looked up again. One-shot: removed once the cache is
+// cleared.
+const TriggerGitlabResolveAnnotationKey = GroupName + "/gitlab-resolve"
