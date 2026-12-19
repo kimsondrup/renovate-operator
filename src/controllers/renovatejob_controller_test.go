@@ -658,36 +658,6 @@ func TestReconcileAddsFinalizerWhenSyncEnabled(t *testing.T) {
 	}
 }
 
-func TestReconcileRemovesFinalizerWhenSyncDisabled(t *testing.T) {
-	job := makeRenovateJob("no-sync", "default", nil)
-	job.Spec.Image = "ghcr.io/renovatebot/renovate:38.0.0"
-	job.Spec.Provider = &api.RenovateProvider{Name: "github"}
-	job.Spec.Parallelism = 1
-	job.Finalizers = []string{api.FinalizerWebhookCleanup}
-	cl := buildFakeK8sClient(t, job)
-
-	mgr := &fakeManager{getFn: func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
-		current := &api.RenovateJob{}
-		if err := cl.Get(ctx, k8stypes.NamespacedName{Name: name, Namespace: namespace}, current); err != nil {
-			return nil, err
-		}
-		return current, nil
-	}}
-
-	reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: &fakeScheduler{}, Discovery: &fakeDiscovery{}, K8sClient: cl, GithubApp: &fakeGithubAppToken{}, Policy: policy.Policy{Disabled: true}}
-	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{Name: "no-sync", Namespace: "default"}); err != nil {
-		t.Fatalf("unexpected reconcile error: %v", err)
-	}
-
-	updated := &api.RenovateJob{}
-	if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "no-sync", Namespace: "default"}, updated); err != nil {
-		t.Fatalf("failed to get job: %v", err)
-	}
-	if controllerutil.ContainsFinalizer(updated, api.FinalizerWebhookCleanup) {
-		t.Error("expected webhook cleanup finalizer to be removed when sync is disabled")
-	}
-}
-
 func TestReconcileCleansUpWebhooksOnDeletion(t *testing.T) {
 	job := syncEnabledJob("deleting", "default")
 	job.Finalizers = []string{api.FinalizerWebhookCleanup}

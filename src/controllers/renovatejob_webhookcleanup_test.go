@@ -23,16 +23,36 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// reconcileDeletion reconciles a RenovateJob being deleted, with the webhook
-// cleanup answering cleanupErr, and returns the result, the job as stored
-// afterwards (nil once deleted) and the Events recorded.
-func reconcileDeletion(t *testing.T, cleanupErr error) (ctrl.Result, *api.RenovateJob, []string) {
-	t.Helper()
-	job := syncEnabledJob("deleting", "default")
-	job.Finalizers = []string{api.FinalizerWebhookCleanup}
+// cleanupReconcile is what one reconcile of a RenovateJob with the webhook
+// cleanup finalizer did.
+type cleanupReconcile struct {
+	result    ctrl.Result
+	stored    *api.RenovateJob // nil once deleted
+	events    []string
+	cleanups  int
+	scheduled bool
+}
+
+func (c cleanupReconcile) keptFinalizer() bool {
+	return c.stored != nil && controllerutil.ContainsFinalizer(c.stored, api.FinalizerWebhookCleanup)
+}
+
+// deleting marks the job as being deleted.
+func deleting(job *api.RenovateJob) {
 	now := metav1.Now()
 	job.DeletionTimestamp = &now
+}
+
+// reconcileWithCleanup reconciles a RenovateJob with webhook sync on and the
+// webhook cleanup finalizer, after change edits it, with the webhook cleanup
+// answering cleanupErr.
+func reconcileWithCleanup(t *testing.T, change func(*api.RenovateJob), cleanupErr error) cleanupReconcile {
+	t.Helper()
+	job := syncEnabledJob("j", "default")
+	job.Finalizers = []string{api.FinalizerWebhookCleanup}
+	change(job)
 	cl := buildFakeK8sClient(t, job)
+	var got cleanupReconcile
 	mgr := &fakeManager{
 		getFn: func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
 			current := &api.RenovateJob{}
@@ -41,43 +61,45 @@ func reconcileDeletion(t *testing.T, cleanupErr error) (ctrl.Result, *api.Renova
 			}
 			return current, nil
 		},
-		cleanupWebhooksFn: func(context.Context, crdManager.RenovateJobIdentifier) error { return cleanupErr },
+		cleanupWebhooksFn: func(context.Context, crdManager.RenovateJobIdentifier) error {
+			got.cleanups++
+			return cleanupErr
+		},
 	}
 	recorder := events.NewFakeRecorder(10)
-	reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: &fakeScheduler{}, Discovery: &fakeDiscovery{}, K8sClient: cl, GithubApp: &fakeGithubAppToken{}, Recorder: recorder}
+	scheduler := &fakeScheduler{}
+	reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: scheduler, Discovery: &fakeDiscovery{}, K8sClient: cl, GithubApp: &fakeGithubAppToken{}, Policy: policy.Policy{Disabled: true}, Recorder: recorder}
 
-	result, err := reconciler.Reconcile(context.Background(), ctrl.Request{Name: "deleting", Namespace: "default"})
-	if err != nil {
+	var err error
+	if got.result, err = reconciler.Reconcile(context.Background(), ctrl.Request{Name: "j", Namespace: "default"}); err != nil {
 		t.Fatalf("unexpected reconcile error: %v", err)
 	}
-
-	var stored *api.RenovateJob
-	current := &api.RenovateJob{}
-	if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "deleting", Namespace: "default"}, current); err == nil {
-		stored = current
+	stored := &api.RenovateJob{}
+	if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "j", Namespace: "default"}, stored); err == nil {
+		got.stored = stored
 	}
-	var recorded []string
 	for len(recorder.Events) > 0 {
-		recorded = append(recorded, <-recorder.Events)
+		got.events = append(got.events, <-recorder.Events)
 	}
-	return result, stored, recorded
+	got.scheduled = scheduler.addCalled
+	return got
 }
 
 // A finalizer released while webhooks remain leaves them on the platform with
 // nothing to remove them, so a cleanup that can still succeed keeps it and
 // retries, with a Warning Event saying why the deletion waits.
 func TestReconcileRetriesWebhookCleanupWhileWebhooksRemain(t *testing.T) {
-	result, stored, recorded := reconcileDeletion(t, errors.New("org/a: deleting webhook 7: unexpected status 403: forbidden"))
+	got := reconcileWithCleanup(t, deleting, errors.New("org/a: deleting webhook 7: unexpected status 403: forbidden"))
 
-	if want := (ctrl.Result{RequeueAfter: 30 * time.Second}); result != want {
-		t.Errorf("result = %+v, want %+v", result, want)
+	if want := (ctrl.Result{RequeueAfter: 30 * time.Second}); got.result != want {
+		t.Errorf("result = %+v, want %+v", got.result, want)
 	}
-	if stored == nil || !controllerutil.ContainsFinalizer(stored, api.FinalizerWebhookCleanup) {
+	if !got.keptFinalizer() {
 		t.Error("the webhook cleanup finalizer was released while webhooks remain")
 	}
 	want := []string{"Warning WebhookCleanupFailed Removing webhooks failed, retrying: org/a: deleting webhook 7: unexpected status 403: forbidden"}
-	if !slices.Equal(recorded, want) {
-		t.Errorf("events = %q, want %q", recorded, want)
+	if !slices.Equal(got.events, want) {
+		t.Errorf("events = %q, want %q", got.events, want)
 	}
 }
 
@@ -87,17 +109,17 @@ func TestReconcileRetriesWebhookCleanupWhileWebhooksRemain(t *testing.T) {
 func TestReconcileReleasesWebhookFinalizerWhenCleanupIsAbandoned(t *testing.T) {
 	cleanupErr := fmt.Errorf(`%w: failed to create git provider client: secrets "platform" not found`, crdManager.ErrWebhookCleanupAbandoned)
 
-	result, stored, recorded := reconcileDeletion(t, cleanupErr)
+	got := reconcileWithCleanup(t, deleting, cleanupErr)
 
-	if result != (ctrl.Result{}) {
-		t.Errorf("result = %+v, want none", result)
+	if got.result != (ctrl.Result{}) {
+		t.Errorf("result = %+v, want none", got.result)
 	}
-	if stored != nil && controllerutil.ContainsFinalizer(stored, api.FinalizerWebhookCleanup) {
+	if got.keptFinalizer() {
 		t.Error("the webhook cleanup finalizer stayed although no retry can remove the webhooks")
 	}
 	want := []string{`Warning WebhookCleanupAbandoned Webhooks left on the platform: the webhooks cannot be removed: failed to create git provider client: secrets "platform" not found`}
-	if !slices.Equal(recorded, want) {
-		t.Errorf("events = %q, want %q", recorded, want)
+	if !slices.Equal(got.events, want) {
+		t.Errorf("events = %q, want %q", got.events, want)
 	}
 }
 
@@ -114,12 +136,12 @@ func TestReconcileCutsLongEventNotes(t *testing.T) {
 		{"multi-byte", strings.Repeat("é", 1000), prefix + strings.Repeat("é", (1024-3-len(prefix))/2) + "..."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, recorded := reconcileDeletion(t, errors.New(tc.cleanupErr))
+			got := reconcileWithCleanup(t, deleting, errors.New(tc.cleanupErr))
 
-			if len(recorded) != 1 {
-				t.Fatalf("events = %q, want one", recorded)
+			if len(got.events) != 1 {
+				t.Fatalf("events = %q, want one", got.events)
 			}
-			if note := strings.TrimPrefix(recorded[0], "Warning WebhookCleanupFailed "); note != tc.want {
+			if note := strings.TrimPrefix(got.events[0], "Warning WebhookCleanupFailed "); note != tc.want {
 				t.Errorf("note has %d bytes (valid UTF-8: %t), want the %d of %q", len(note), utf8.ValidString(note), len(tc.want), tc.want)
 			}
 		})
@@ -153,5 +175,92 @@ func TestReconcileStopsWhenTheWebhookFinalizerCannotBeAdded(t *testing.T) {
 	}
 	if scheduler.addCalled {
 		t.Error("discovery was scheduled without the webhook cleanup finalizer")
+	}
+}
+
+// syncTurnedOff lists every way to turn webhook sync off.
+var syncTurnedOff = []struct {
+	name   string
+	change func(*api.RenovateJob)
+}{
+	{"sync disabled", func(j *api.RenovateJob) { j.Spec.Webhook.Sync.Enabled = false }},
+	{"webhook disabled", func(j *api.RenovateJob) { j.Spec.Webhook.Enabled = false }},
+	{"sync block removed", func(j *api.RenovateJob) { j.Spec.Webhook.Sync = nil }},
+	{"webhook block removed", func(j *api.RenovateJob) { j.Spec.Webhook = nil }},
+}
+
+// Once webhook sync is off, the finalizer comes off only after the webhooks
+// are removed. Dropped first, deleting the job before the next discovery, or
+// removing a block discovery then skips, would leave them on the platform.
+func TestReconcileRemovesWebhooksBeforeDroppingTheFinalizerOnceSyncIsOff(t *testing.T) {
+	for _, tc := range syncTurnedOff {
+		t.Run(tc.name, func(t *testing.T) {
+			got := reconcileWithCleanup(t, tc.change, nil)
+
+			if got.cleanups != 1 {
+				t.Errorf("the cleanup ran %d times, want once", got.cleanups)
+			}
+			if got.keptFinalizer() {
+				t.Error("the finalizer stayed after the webhooks were removed")
+			}
+			if len(got.events) != 0 {
+				t.Errorf("events = %q, want none", got.events)
+			}
+			if want := (ctrl.Result{RequeueAfter: time.Minute}); got.result != want || !got.scheduled {
+				t.Errorf("result = %+v, scheduled = %t, want %+v and scheduled", got.result, got.scheduled, want)
+			}
+		})
+	}
+}
+
+// Once webhook sync is off, a cleanup that fails keeps the finalizer, even
+// one that could never succeed: on a live job the finalizer holds nothing up,
+// and a missing Secret can be put back. The rest of the reconcile goes on.
+func TestReconcileKeepsTheFinalizerWhileWebhooksRemainOnceSyncIsOff(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cleanupErr error
+	}{
+		{"a delete failed", errors.New("org/a: deleting webhook 7: unexpected status 403: forbidden")},
+		{"no retry can succeed", fmt.Errorf(`%w: failed to create git provider client: secrets "platform" not found`, crdManager.ErrWebhookCleanupAbandoned)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := reconcileWithCleanup(t, syncTurnedOff[0].change, tc.cleanupErr)
+
+			if !got.keptFinalizer() {
+				t.Error("the finalizer was dropped while webhooks remain")
+			}
+			if want := []string{"Warning WebhookCleanupFailed Removing webhooks failed, retrying: " + tc.cleanupErr.Error()}; !slices.Equal(got.events, want) {
+				t.Errorf("events = %q, want %q", got.events, want)
+			}
+			if want := (ctrl.Result{RequeueAfter: time.Minute}); got.result != want || !got.scheduled {
+				t.Errorf("result = %+v, scheduled = %t, want %+v and scheduled", got.result, got.scheduled, want)
+			}
+		})
+	}
+}
+
+// While another webhook operation of the job runs, the cleanup removes
+// nothing, so the finalizer stays for a later reconcile, without an Event.
+func TestReconcileKeepsTheFinalizerWhileAnotherOperationRunsOnceSyncIsOff(t *testing.T) {
+	got := reconcileWithCleanup(t, syncTurnedOff[0].change, crdManager.ErrWebhookOperationRunning)
+
+	if !got.keptFinalizer() {
+		t.Error("the finalizer was dropped while another operation runs")
+	}
+	if len(got.events) != 0 {
+		t.Errorf("events = %q, want none", got.events)
+	}
+}
+
+// While webhook sync is on, the reconcile removes no webhooks.
+func TestReconcileLeavesWebhooksWhileSyncIsOn(t *testing.T) {
+	got := reconcileWithCleanup(t, func(*api.RenovateJob) {}, nil)
+
+	if got.cleanups != 0 {
+		t.Errorf("the cleanup ran %d times while sync is on", got.cleanups)
+	}
+	if !got.keptFinalizer() {
+		t.Error("the finalizer was dropped while sync is on")
 	}
 }

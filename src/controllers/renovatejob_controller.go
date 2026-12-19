@@ -117,7 +117,7 @@ func (r *RenovateJobReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 		// Before anything that can create webhooks: without the finalizer,
 		// deleting the job would leave them behind.
-		if err := r.ensureWebhookCleanupFinalizer(ctx, renovateJob, effectiveJob); err != nil {
+		if err := r.ensureWebhookCleanupFinalizer(ctx, logger, renovateJob, effectiveJob); err != nil {
 			return ctrl.Result{}, fmt.Errorf("updating the webhook cleanup finalizer: %w", err)
 		}
 		r.resetOrphanedRunning(ctx, renovateJob)
@@ -239,7 +239,11 @@ func missingRequiredSpecFields(spec api.RenovateJobSpec) string {
 	return strings.Join(missing, ", ") + " must be set, on the RenovateJob or on the template it references"
 }
 
-func (r *RenovateJobReconciler) ensureWebhookCleanupFinalizer(ctx context.Context, renovateJob *api.RenovateJob, effectiveJob *api.RenovateJob) error {
+// ensureWebhookCleanupFinalizer adds the webhook cleanup finalizer while
+// webhook sync is on. Once sync is turned off, it removes the operator's
+// webhooks first and drops the finalizer only when they are gone: dropped
+// earlier, a deletion or a removed webhook block would leave them behind.
+func (r *RenovateJobReconciler) ensureWebhookCleanupFinalizer(ctx context.Context, logger logr.Logger, renovateJob *api.RenovateJob, effectiveJob *api.RenovateJob) error {
 	// A dangling templateRef leaves the effective spec unknown; leave the finalizer
 	// as-is rather than guess whether webhook sync is configured.
 	if effectiveJob == nil {
@@ -253,9 +257,13 @@ func (r *RenovateJobReconciler) ensureWebhookCleanupFinalizer(ctx context.Contex
 	}
 	if syncEnabled {
 		controllerutil.AddFinalizer(renovateJob, api.FinalizerWebhookCleanup)
-	} else {
-		controllerutil.RemoveFinalizer(renovateJob, api.FinalizerWebhookCleanup)
+		return r.K8sClient.Update(ctx, renovateJob)
 	}
+
+	if !r.removeWebhooks(ctx, logger, renovateJob) {
+		return nil
+	}
+	controllerutil.RemoveFinalizer(renovateJob, api.FinalizerWebhookCleanup)
 	return r.K8sClient.Update(ctx, renovateJob)
 }
 
@@ -277,8 +285,10 @@ func (r *RenovateJobReconciler) handleDeletion(ctx context.Context, logger logr.
 }
 
 // removeWebhooks removes the operator's webhooks from the job's repos and
-// reports whether the webhook cleanup finalizer can go: once they are gone, or
-// once no retry can remove them, recorded in a Warning Event.
+// reports whether the webhook cleanup finalizer can go: once they are gone, or,
+// for a job being deleted, once no retry can remove them, recorded in a
+// Warning Event. A live job keeps it: it holds nothing up there, and a missing
+// Secret can be put back.
 func (r *RenovateJobReconciler) removeWebhooks(ctx context.Context, logger logr.Logger, renovateJob *api.RenovateJob) bool {
 	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
 	err := r.Manager.CleanupWebhooks(ctx, jobId)
@@ -288,7 +298,7 @@ func (r *RenovateJobReconciler) removeWebhooks(ctx context.Context, logger logr.
 	case stderrors.Is(err, crdManager.ErrWebhookOperationRunning):
 		logger.Info("another webhook operation of this job is running, removing its webhooks later")
 		return false
-	case stderrors.Is(err, crdManager.ErrWebhookCleanupAbandoned):
+	case stderrors.Is(err, crdManager.ErrWebhookCleanupAbandoned) && !renovateJob.DeletionTimestamp.IsZero():
 		// Holding the finalizer would block the deletion, and a namespace
 		// teardown with it, for good.
 		logger.Error(err, "cannot remove the webhooks, leaving them on the platform")

@@ -145,3 +145,45 @@ func TestCleanupRetriesWhenKubernetesFails(t *testing.T) {
 		})
 	}
 }
+
+// Removing the webhook block also removes its baseUrl, and the install may set
+// no WEBHOOK_BASE_URL. Hooks are matched on their path and job parameters, so
+// the cleanup still removes them; refused for want of a host, it would leave
+// them behind.
+func TestCleanupNeedsNoDeliveryHost(t *testing.T) {
+	provider := &recordingProvider{}
+	mgr, job, _ := refreshManager(t, provider, map[string]string{"org/a": ""})
+	mgr.gitProviderClientFactory = stubFactory{provider: provider}
+	job.Spec.Webhook = nil
+	if err := mgr.client.Create(context.Background(), job); err != nil {
+		t.Fatalf("failed to create job: %v", err)
+	}
+
+	if err := mgr.CleanupWebhooks(context.Background(), RenovateJobIdentifier{Name: job.Name, Namespace: job.Namespace}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := []string{"org/a"}; !slices.Equal(provider.deleted, want) {
+		t.Errorf("deleted = %v, want %v", provider.deleted, want)
+	}
+}
+
+// Setting hooks up still needs the delivery host: a hook created without one
+// would deliver nowhere.
+func TestWebhookSetupStillNeedsADeliveryHost(t *testing.T) {
+	provider := &recordingProvider{}
+	mgr, job, jobID := webhookLockManager(t, provider, provider, map[string]string{"org/a": ""})
+	delete(provider.hooks, "org/a")
+	job.Spec.Webhook.BaseURL = ""
+	if err := mgr.client.Update(context.Background(), job); err != nil {
+		t.Fatalf("failed to update job: %v", err)
+	}
+
+	err := mgr.SyncWebhooks(context.Background(), jobID, nil)
+
+	if !errors.Is(err, errWebhookBaseURLUnknown) {
+		t.Errorf("err = %v, want %v", err, errWebhookBaseURLUnknown)
+	}
+	if len(provider.listed) != 0 || len(provider.created) != 0 {
+		t.Errorf("platform calls: listed=%v created=%v", provider.listed, provider.created)
+	}
+}

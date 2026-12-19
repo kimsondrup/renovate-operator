@@ -3,7 +3,7 @@
 Automatic webhook sync removes the need to add the operator's webhook to every repository by hand.
 After each autodiscovery cycle, the operator ensures a webhook exists on every repository that was discovered for the RenovateJob, so checkbox interactions (Dependency Dashboard, PR rebase checkboxes) trigger Renovate runs without any per-repo setup.
 
-When a repo drops out of the project list (or sync is disabled), the operator removes its webhook there, and when the RenovateJob is deleted, a finalizer removes the operator's webhooks from all of the job's repositories before the resource goes away.
+When a repo drops out of the project list, the operator removes its webhook there. When sync is turned off or the RenovateJob is deleted, it removes its webhooks from all of the job's repositories.
 
 Sync runs as part of the regular discovery schedule — there is no separate schedule to configure.
 
@@ -143,9 +143,15 @@ Webhook sync runs automatically at the end of each autodiscovery cycle (controll
 
 1. The operator takes the projects discovered for the RenovateJob as the desired repo list.
 2. For each repo, it looks for an existing hook belonging to this RenovateJob. A hook is recognised by the platform endpoint path plus the `namespace`/`job` parameters of its delivery URL; the host is deliberately not part of that identity. If no such hook exists, it creates one; if the hook's delivery URL, events or active state drifted from the desired configuration (e.g. the base URL changed, or the hook subscribes to more events than the operator needs), it is updated in place. If the repo has more than one such hook, the extra ones are deleted. The auth token is write-only on every platform and cannot be drift-checked — it is only (re)applied when a hook is created or updated for another reason.
-3. Repos that dropped out of the project list since the previous discovery are cleaned up — the operator deletes its webhook (matched on the same identity) on each of them. Disabling sync removes the operator's webhook from all of the job's repos on the next discovery cycle.
+3. Repos that dropped out of the project list since the previous discovery are cleaned up — the operator deletes its webhook (matched on the same identity) on each of them. Turning sync off removes the operator's webhooks from all of the job's repos, see [Turning sync off](#turning-sync-off).
 4. Deleting the RenovateJob triggers the `renovate-operator.mogenius.com/webhook-cleanup` finalizer, which removes the operator's webhooks from all of the job's repos. See [Deleting a RenovateJob](#deleting-a-renovatejob) for what happens when removal fails.
 5. Ensure failures (e.g. missing permission to manage webhooks) are logged and retried on the next cycle; they never block discovery. When a repo drops out of the project list, a **removal** that fails is not retried — the orphaned hook is logged and must be removed manually (harmless otherwise: its deliveries are rejected by the operator).
+
+## Turning sync off
+
+Sync is off when `sync.enabled` or `webhook.enabled` is `false`, or when either block is removed. The operator then removes its webhooks from all of the job's repos. If that fails, it records a `WebhookCleanupFailed` Warning event on the RenovateJob and keeps trying.
+
+When `sync.secretRef` is set, turn sync off with `sync.enabled: false` rather than by removing the block: without the block, the operator removes the hooks with the job's own platform token, which may not be allowed to manage webhooks.
 
 ## Deleting a RenovateJob
 
@@ -166,6 +172,6 @@ The token's scope is usually sufficient (GitHub's `repo` scope includes reposito
 Note that this is more than Renovate itself needs (push/Developer access), so a bot account deliberately kept at minimal permissions may be able to run Renovate but not sync webhooks.
 Repos where the token lacks that permission fail with a log message and are skipped; Renovate runs are unaffected.
 
-To keep the Renovate bot account at minimal permissions, configure a dedicated webhook-management token via `sync.secretRef` — webhook sync then uses that token for all platform calls while Renovate keeps using the job's own token. The dedicated token is also used to clean up leftover managed hooks after sync is disabled, so keep the secret around until cleanup has run.
+To keep the Renovate bot account at minimal permissions, configure a dedicated webhook-management token via `sync.secretRef` — webhook sync then uses that token for all platform calls while Renovate keeps using the job's own token. The dedicated token is also used to clean up leftover managed hooks after sync is disabled, so keep the secret until those hooks have been removed.
 
 **GitHub App users** (`spec.githubAppReference`): installation tokens only carry the permissions granted to the app, and a Renovate app set up per the Renovate docs typically does not include webhook access. Add the **"Repository webhooks: Read and write"** permission to your GitHub App (and accept the updated permissions on the installation) for webhook sync to work.

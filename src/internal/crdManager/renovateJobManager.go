@@ -99,8 +99,9 @@ type RenovateJobManager interface {
 	// ErrWebhookOperationRunning.
 	RefreshWebhookAuth(ctx context.Context, effectiveJob *api.RenovateJob) error
 	// CleanupWebhooks removes the operator's webhooks from every project of
-	// the RenovateJob. Called by the deletion finalizer. While another webhook
-	// operation of the job runs, it removes nothing and returns
+	// the RenovateJob. Called when the job is deleted, or its webhook sync is
+	// turned off, while it has the webhook cleanup finalizer. While another
+	// webhook operation of the job runs, it removes nothing and returns
 	// ErrWebhookOperationRunning. An error wrapping ErrWebhookCleanupAbandoned
 	// means the webhooks can never be removed; any other error, that a retry
 	// may.
@@ -465,8 +466,9 @@ func (r *renovateJobManager) ReconcileProjects(ctx context.Context, renovateJob 
 var ErrWebhookOperationRunning = errors.New("another webhook operation of this job is running")
 
 // webhookLock returns the job's lock. A job has three webhook operations:
-// discovery's SyncWebhooks, the reconciler's auth-token push and the deletion
-// cleanup. Only one runs at a time, because two at once can both create a hook
+// discovery's SyncWebhooks, the reconciler's auth-token push and its cleanup
+// of the job's webhooks, when the job is deleted or its webhook sync turned
+// off. Only one runs at a time, because two at once can both create a hook
 // on a project that has none:
 //
 //	discovery: lists the project's hooks, finds none
@@ -751,6 +753,11 @@ func (r *renovateJobManager) runWebhookSyncLocked(ctx context.Context, renovateJ
 	}
 
 	rawURL, err := webhookURLForJob(renovateJob)
+	if errors.Is(err, errWebhookBaseURLUnknown) && len(desired) == 0 {
+		// A hook is matched on its path and job parameters, never its host, so
+		// removing hooks needs no delivery host.
+		rawURL, err = webhookURLWithBase(renovateJob, removalOnlyBaseURL)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -788,6 +795,14 @@ func (r *renovateJobManager) runWebhookSyncLocked(ctx context.Context, renovateJ
 	return webhookSync.Sync(ctx, r.logger.WithName("webhook-sync"), gitProvider, opts, desired, removed), nil
 }
 
+// errWebhookBaseURLUnknown is returned by webhookURLForJob when neither the
+// job nor the install sets the webhook's base URL.
+var errWebhookBaseURLUnknown = errors.New("webhook delivery URL is unknown: set spec.webhook.baseUrl on the RenovateJob, or expose the webhook via the chart's webhook.route/webhook.ingress (WEBHOOK_BASE_URL)")
+
+// removalOnlyBaseURL stands in for an unknown delivery host when hooks are
+// only removed. The .invalid top-level domain never resolves.
+const removalOnlyBaseURL = "https://delivery-host.invalid"
+
 func webhookURLForJob(renovateJob *api.RenovateJob) (string, error) {
 	baseURL := ""
 	if renovateJob.Spec.Webhook != nil {
@@ -797,8 +812,14 @@ func webhookURLForJob(renovateJob *api.RenovateJob) (string, error) {
 		baseURL = config.GetValue("WEBHOOK_BASE_URL")
 	}
 	if baseURL == "" {
-		return "", fmt.Errorf("webhook delivery URL is unknown: set spec.webhook.baseUrl on the RenovateJob, or expose the webhook via the chart's webhook.route/webhook.ingress (WEBHOOK_BASE_URL)")
+		return "", errWebhookBaseURLUnknown
 	}
+	return webhookURLWithBase(renovateJob, baseURL)
+}
+
+// webhookURLWithBase is the job's webhook delivery URL under baseURL, without
+// the job parameters.
+func webhookURLWithBase(renovateJob *api.RenovateJob, baseURL string) (string, error) {
 	platform, _ := utils.GetPlatformAndEndpoint(renovateJob.Spec.Provider)
 	path, err := utils.WebhookEndpointPath(platform)
 	if err != nil {
