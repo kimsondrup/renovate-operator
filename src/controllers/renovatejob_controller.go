@@ -129,7 +129,9 @@ func (r *RenovateJobReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// The webhook auth token is write-only on the platforms, so a rotated
 		// Secret is pushed to the hooks here; each project records the Secret
 		// version it last received, and failed projects are retried next time.
-		if err := r.Manager.RefreshWebhookAuth(ctx, effectiveJob); err != nil {
+		if err := r.Manager.RefreshWebhookAuth(ctx, effectiveJob); stderrors.Is(err, crdManager.ErrWebhookOperationRunning) {
+			logger.V(1).Info("another webhook operation of this job is running, skipping the webhook auth-token check")
+		} else if err != nil {
 			logger.Error(err, "failed to push the webhook auth token, retrying on the next reconcile")
 		}
 		span.SetStatus(codes.Ok, "")
@@ -256,7 +258,14 @@ func (r *RenovateJobReconciler) handleDeletion(ctx context.Context, logger logr.
 	}
 
 	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
-	if err := r.Manager.CleanupWebhooks(ctx, jobId); err != nil {
+	err := r.Manager.CleanupWebhooks(ctx, jobId)
+	if stderrors.Is(err, crdManager.ErrWebhookOperationRunning) {
+		// Keep the finalizer and retry soon: the deletion waits on this, and a
+		// retry while the lock is still taken costs nothing.
+		logger.Info("another webhook operation of this job is running, removing its webhooks shortly")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if err != nil {
 		logger.Error(err, "failed to clean up webhooks during deletion, hooks may remain on the platform")
 	}
 

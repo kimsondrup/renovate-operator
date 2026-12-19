@@ -726,6 +726,46 @@ func TestReconcileCleansUpWebhooksOnDeletion(t *testing.T) {
 	}
 }
 
+// While another webhook operation of the job runs, the cleanup removes nothing.
+// The finalizer must stay and the job be retried, or deleting it would leave
+// every hook on the platform.
+func TestReconcileKeepsWebhookFinalizerWhileAnotherOperationRuns(t *testing.T) {
+	job := syncEnabledJob("deleting", "default")
+	job.Finalizers = []string{api.FinalizerWebhookCleanup}
+	now := metav1.Now()
+	job.DeletionTimestamp = &now
+	cl := buildFakeK8sClient(t, job)
+
+	mgr := &fakeManager{
+		getFn: func(ctx context.Context, name, namespace string) (*api.RenovateJob, error) {
+			current := &api.RenovateJob{}
+			if err := cl.Get(ctx, k8stypes.NamespacedName{Name: name, Namespace: namespace}, current); err != nil {
+				return nil, err
+			}
+			return current, nil
+		},
+		cleanupWebhooksFn: func(ctx context.Context, jobId crdManager.RenovateJobIdentifier) error {
+			return crdManager.ErrWebhookOperationRunning
+		},
+	}
+
+	reconciler := &RenovateJobReconciler{Manager: mgr, Scheduler: &fakeScheduler{}, Discovery: &fakeDiscovery{}, K8sClient: cl, GithubApp: &fakeGithubAppToken{}}
+	result, err := reconciler.Reconcile(context.Background(), ctrl.Request{Name: "deleting", Namespace: "default"})
+	if err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	if want := (ctrl.Result{RequeueAfter: 5 * time.Second}); result != want {
+		t.Errorf("result = %+v, want %+v", result, want)
+	}
+	updated := &api.RenovateJob{}
+	if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "deleting", Namespace: "default"}, updated); err != nil {
+		t.Fatalf("failed to get job: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(updated, api.FinalizerWebhookCleanup) {
+		t.Error("expected the webhook cleanup finalizer to stay while another operation runs")
+	}
+}
+
 // A project dispatched moments ago can be Running in the cache before its Job shows up there.
 // The orphan check must leave it alone, or the run's result is lost and its slot freed early;
 // only a project Running for longer than the grace period with no Job is reset.

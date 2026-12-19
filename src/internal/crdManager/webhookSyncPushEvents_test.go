@@ -80,7 +80,7 @@ func TestRunWebhookSyncSubscribesPushOnlyWhenItTriggers(t *testing.T) {
 			job.Spec.Webhook.TriggerOnEvent = tt.job
 
 			written = nil
-			if _, err := mgr.runWebhookSync(context.Background(), job, RenovateJobIdentifier{Name: "j", Namespace: "n"}, []string{"org/a"}, nil, false); err != nil {
+			if _, err := mgr.runWebhookSyncLocked(context.Background(), job, RenovateJobIdentifier{Name: "j", Namespace: "n"}, []string{"org/a"}, nil, false); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			slices.Sort(written)

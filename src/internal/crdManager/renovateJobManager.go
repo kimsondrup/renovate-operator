@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	api "renovate-operator/api/v1alpha1"
@@ -78,7 +79,8 @@ type RenovateJobManager interface {
 	// SyncWebhooks ensures the operator's webhook exists on every project of
 	// the RenovateJob and removes it from the given removed projects (the diff
 	// reported by ReconcileProjects). Stateless: hooks are identified by their
-	// delivery URL on the platform.
+	// delivery URL on the platform. It waits while another webhook operation of
+	// the job runs, and for a job being deleted it only removes hooks.
 	SyncWebhooks(ctx context.Context, job RenovateJobIdentifier, removedProjects []string) error
 	// RefreshWebhookAuth pushes the webhook auth token of the given effective
 	// (template-resolved) job to the hook of every project whose recorded
@@ -90,10 +92,14 @@ type RenovateJobManager interface {
 	// call; the returned error names them. Without webhook sync and
 	// authentication, recorded versions are cleared instead, so re-enabling
 	// pushes again. Runs on every reconcile; when nothing is stale it costs one
-	// Secret get and one cached list.
+	// Secret get and one cached list. If another webhook operation of the job
+	// runs when there is something to push, it pushes nothing and returns
+	// ErrWebhookOperationRunning.
 	RefreshWebhookAuth(ctx context.Context, effectiveJob *api.RenovateJob) error
 	// CleanupWebhooks removes the operator's webhook from every project of the
-	// RenovateJob. Called by the deletion finalizer.
+	// RenovateJob. Called by the deletion finalizer. While another webhook
+	// operation of the job runs, it removes nothing and returns
+	// ErrWebhookOperationRunning.
 	CleanupWebhooks(ctx context.Context, job RenovateJobIdentifier) error
 	// StreamLogsForProject returns an io.ReadCloser that streams NDJSON log lines for the given
 	// project. For running pods Follow is true so the stream stays open until the container exits.
@@ -130,6 +136,7 @@ type renovateJobManager struct {
 	logStore                 logStore.LogStore
 	logReader                podLogs.PodLogReader
 	policy                   policy.Policy
+	webhookLocks             sync.Map
 }
 
 type RenovateJobIdentifier struct {
@@ -446,7 +453,51 @@ func (r *renovateJobManager) ReconcileProjects(ctx context.Context, renovateJob 
 	return removed, nil
 }
 
+// ErrWebhookOperationRunning is returned instead of waiting for the job's lock
+// by the two operations that run on the RenovateJob reconciler's only worker,
+// RefreshWebhookAuth and CleanupWebhooks: waiting there would hold up every
+// other job for as long as the running operation takes. The reconciler runs
+// both again later.
+var ErrWebhookOperationRunning = errors.New("another webhook operation of this job is running")
+
+// webhookLock returns the job's lock. A job has three webhook operations:
+// discovery's SyncWebhooks, the reconciler's auth-token push and the deletion
+// cleanup. Only one runs at a time, because two at once can both create a hook
+// on a project that has none:
+//
+//	discovery: lists the project's hooks, finds none
+//	push:      lists the project's hooks, finds none
+//	discovery: creates a hook
+//	push:      creates a second hook
+//
+// Whether code runs under the lock shows in the function it is in:
+//
+//   - SyncWebhooks, pushWebhookAuth and CleanupWebhooks take it before
+//     anything else and hold it until they return;
+//   - a function named ...Locked needs its caller to hold it;
+//   - no other function holds it.
+//
+// Hook writes go under the lock, and so does reading what they are based on:
+// an operation lists the job's projects only once it holds the lock, and
+// discovery and the cleanup load the job then too, so each acts on what the
+// operation before it left. Other Kubernetes writes stay outside it. A new
+// operation also goes into webhookOperations in webhookLock_test.go.
+//
+// The lock exists in this process only. Locks are never removed from the map:
+// one small mutex per job, and removing one that a caller is about to take
+// would let two run.
+func (r *renovateJobManager) webhookLock(job RenovateJobIdentifier) *sync.Mutex {
+	lock, _ := r.webhookLocks.LoadOrStore(job, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
 func (r *renovateJobManager) SyncWebhooks(ctx context.Context, job RenovateJobIdentifier, removedProjects []string) error {
+	// Wait for the lock instead of skipping: no later run is told
+	// removedProjects, so a skipped run would leave their hooks behind for good.
+	lock := r.webhookLock(job)
+	lock.Lock()
+	defer lock.Unlock()
+
 	renovateJob, err := r.loadEffectiveJob(ctx, job.Name, job.Namespace)
 	var projectList api.RenovateProjectList
 	var listErr error
@@ -467,7 +518,10 @@ func (r *renovateJobManager) SyncWebhooks(ctx context.Context, job RenovateJobId
 	if webhook == nil || webhook.Sync == nil {
 		return nil
 	}
-	syncEnabled := webhook.Enabled && webhook.Sync.Enabled
+	// Create no hooks for a job that is being deleted: its cleanup may already
+	// have run, and nothing would remove a hook created after it. Like a job
+	// with webhook sync turned off, it only has hooks removed.
+	syncEnabled := webhook.Enabled && webhook.Sync.Enabled && renovateJob.DeletionTimestamp == nil
 
 	current := make([]string, 0, len(projectList.Items))
 	for _, p := range projectList.Items {
@@ -484,76 +538,103 @@ func (r *renovateJobManager) SyncWebhooks(ctx context.Context, job RenovateJobId
 		return nil
 	}
 
-	_, err = r.runWebhookSync(ctx, renovateJob, job, desired, removed, false)
+	_, err = r.runWebhookSyncLocked(ctx, renovateJob, job, desired, removed, false)
 	return err
 }
 
 func (r *renovateJobManager) RefreshWebhookAuth(ctx context.Context, effectiveJob *api.RenovateJob) error {
-	var projectList api.RenovateProjectList
-	if err := r.client.List(ctx, &projectList,
-		client.InNamespace(effectiveJob.Namespace),
-		client.MatchingLabels{api.LabelRenovateJob: effectiveJob.Name},
-	); err != nil {
-		return fmt.Errorf("failed to list RenovateProjects for webhook auth refresh: %w", err)
-	}
-
 	version, err := r.webhookAuthSecretVersion(ctx, effectiveJob)
 	if err != nil {
 		return err
 	}
 	if version == "" {
-		// While sync or authentication is off, hooks may be removed or rewritten
-		// without a token. Forgetting the recorded versions makes re-enabling
-		// push the token again.
-		var errs []error
-		for i := range projectList.Items {
-			p := &projectList.Items[i]
-			if _, ok := p.Annotations[api.WebhookAuthSecretVersionAnnotationKey]; !ok {
-				continue
-			}
-			if err := RemoveAnnotation(ctx, r.client, p, api.WebhookAuthSecretVersionAnnotationKey); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if len(errs) > 0 {
-			return fmt.Errorf("failed to clear webhook auth secret versions: %w", errors.Join(errs...))
-		}
-		return nil
+		return r.clearWebhookAuthSecretVersions(ctx, effectiveJob)
 	}
 
-	stale := make(map[string]*api.RenovateProject)
-	desired := make([]string, 0)
-	for i := range projectList.Items {
-		p := &projectList.Items[i]
-		if p.Annotations[api.WebhookAuthSecretVersionAnnotationKey] == version {
-			continue
-		}
-		stale[p.Spec.Project] = p
-		desired = append(desired, p.Spec.Project)
-	}
-	if len(desired) == 0 {
-		return nil
-	}
-
-	jobId := RenovateJobIdentifier{Name: effectiveJob.Name, Namespace: effectiveJob.Namespace}
-	failed, err := r.runWebhookSync(ctx, effectiveJob, jobId, desired, nil, true)
+	// Only pushWebhookAuth holds the job's webhook lock. The versions are
+	// recorded after it returns, so a waiting discovery does not also wait for
+	// one write per project.
+	pushed, failed, err := r.pushWebhookAuth(ctx, effectiveJob, version)
 	if err != nil {
 		return err
 	}
 
 	var errs []error
-	for _, project := range desired {
-		if pushErr, ok := failed[project]; ok {
-			errs = append(errs, fmt.Errorf("%s: %w", project, pushErr))
+	for _, p := range pushed {
+		if pushErr, ok := failed[p.Spec.Project]; ok {
+			errs = append(errs, fmt.Errorf("%s: %w", p.Spec.Project, pushErr))
 			continue
 		}
-		if err := AddAnnotation(ctx, r.client, stale[project], api.WebhookAuthSecretVersionAnnotationKey, version); err != nil {
+		if err := AddAnnotation(ctx, r.client, p, api.WebhookAuthSecretVersionAnnotationKey, version); err != nil {
 			// The push succeeded; it is merely repeated on the next call.
-			errs = append(errs, fmt.Errorf("%s: %w", project, err))
+			errs = append(errs, fmt.Errorf("%s: %w", p.Spec.Project, err))
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("webhook auth token not pushed to %d of %d projects: %w", len(errs), len(desired), errors.Join(errs...))
+		return fmt.Errorf("webhook auth token not pushed to %d of %d projects: %w", len(errs), len(pushed), errors.Join(errs...))
+	}
+	return nil
+}
+
+// pushWebhookAuth pushes the webhook auth token to the hook of every project
+// of the job whose recorded version differs from version, the auth Secret's
+// current one. It holds the job's webhook lock from start to return, and returns
+// ErrWebhookOperationRunning if it is taken. It returns the projects it tried
+// and, by project name, the pushes that failed.
+func (r *renovateJobManager) pushWebhookAuth(ctx context.Context, effectiveJob *api.RenovateJob, version string) ([]*api.RenovateProject, map[string]error, error) {
+	jobId := RenovateJobIdentifier{Name: effectiveJob.Name, Namespace: effectiveJob.Namespace}
+	lock := r.webhookLock(jobId)
+	if !lock.TryLock() {
+		return nil, nil, ErrWebhookOperationRunning
+	}
+	defer lock.Unlock()
+
+	projectList, err := r.listJobProjects(ctx, jobId)
+	if err != nil {
+		return nil, nil, err
+	}
+	var stale []*api.RenovateProject
+	var desired []string
+	for i := range projectList.Items {
+		p := &projectList.Items[i]
+		if p.Annotations[api.WebhookAuthSecretVersionAnnotationKey] == version {
+			continue
+		}
+		stale = append(stale, p)
+		desired = append(desired, p.Spec.Project)
+	}
+	if len(desired) == 0 {
+		return nil, nil, nil
+	}
+
+	failed, err := r.runWebhookSyncLocked(ctx, effectiveJob, jobId, desired, nil, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return stale, failed, nil
+}
+
+// clearWebhookAuthSecretVersions forgets the auth Secret version recorded on
+// the job's projects. While sync or authentication is off, hooks may be
+// removed or rewritten without a token, so re-enabling must push it again. It
+// takes no lock: it writes no hooks.
+func (r *renovateJobManager) clearWebhookAuthSecretVersions(ctx context.Context, effectiveJob *api.RenovateJob) error {
+	projectList, err := r.listJobProjects(ctx, RenovateJobIdentifier{Name: effectiveJob.Name, Namespace: effectiveJob.Namespace})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for i := range projectList.Items {
+		p := &projectList.Items[i]
+		if _, ok := p.Annotations[api.WebhookAuthSecretVersionAnnotationKey]; !ok {
+			continue
+		}
+		if err := RemoveAnnotation(ctx, r.client, p, api.WebhookAuthSecretVersionAnnotationKey); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("failed to clear webhook auth secret versions: %w", errors.Join(errs...))
 	}
 	return nil
 }
@@ -583,6 +664,12 @@ func (r *renovateJobManager) webhookAuthSecretVersion(ctx context.Context, effec
 }
 
 func (r *renovateJobManager) CleanupWebhooks(ctx context.Context, job RenovateJobIdentifier) error {
+	lock := r.webhookLock(job)
+	if !lock.TryLock() {
+		return ErrWebhookOperationRunning
+	}
+	defer lock.Unlock()
+
 	renovateJob, err := r.loadEffectiveJob(ctx, job.Name, job.Namespace)
 	var projectList api.RenovateProjectList
 	var listErr error
@@ -606,15 +693,28 @@ func (r *renovateJobManager) CleanupWebhooks(ctx context.Context, job RenovateJo
 	if len(removed) == 0 {
 		return nil
 	}
-	_, err = r.runWebhookSync(ctx, renovateJob, job, nil, removed, false)
+	_, err = r.runWebhookSyncLocked(ctx, renovateJob, job, nil, removed, false)
 	return err
 }
 
-// runWebhookSync builds the provider client and delivery URL, then runs one
-// webhook sync cycle over the given project sets. The error covers setup only;
+// listJobProjects lists the RenovateProjects of the job.
+func (r *renovateJobManager) listJobProjects(ctx context.Context, job RenovateJobIdentifier) (*api.RenovateProjectList, error) {
+	var projectList api.RenovateProjectList
+	if err := r.client.List(ctx, &projectList,
+		client.InNamespace(job.Namespace),
+		client.MatchingLabels{api.LabelRenovateJob: job.Name},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list RenovateProjects of the job: %w", err)
+	}
+	return &projectList, nil
+}
+
+// runWebhookSyncLocked builds the provider client and delivery URL, then runs
+// one webhook sync cycle over the given project sets. The caller must hold the
+// job's webhook lock (see webhookLock). The error covers setup only;
 // per-project ensure failures are returned in the map (a regular sync fails
 // open on them, a forced auth-token push records which projects to retry).
-func (r *renovateJobManager) runWebhookSync(ctx context.Context, renovateJob *api.RenovateJob, job RenovateJobIdentifier, desired, removed []string, forceAuthToken bool) (map[string]error, error) {
+func (r *renovateJobManager) runWebhookSyncLocked(ctx context.Context, renovateJob *api.RenovateJob, job RenovateJobIdentifier, desired, removed []string, forceAuthToken bool) (map[string]error, error) {
 	webhook := renovateJob.Spec.Webhook
 
 	var gitProvider gitProviderClients.GitProviderClient
