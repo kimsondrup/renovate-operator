@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,10 +98,12 @@ type RenovateJobManager interface {
 	// runs when there is something to push, it pushes nothing and returns
 	// ErrWebhookOperationRunning.
 	RefreshWebhookAuth(ctx context.Context, effectiveJob *api.RenovateJob) error
-	// CleanupWebhooks removes the operator's webhook from every project of the
-	// RenovateJob. Called by the deletion finalizer. While another webhook
+	// CleanupWebhooks removes the operator's webhooks from every project of
+	// the RenovateJob. Called by the deletion finalizer. While another webhook
 	// operation of the job runs, it removes nothing and returns
-	// ErrWebhookOperationRunning.
+	// ErrWebhookOperationRunning. An error wrapping ErrWebhookCleanupAbandoned
+	// means the webhooks can never be removed; any other error, that a retry
+	// may.
 	CleanupWebhooks(ctx context.Context, job RenovateJobIdentifier) error
 	// StreamLogsForProject returns an io.ReadCloser that streams NDJSON log lines for the given
 	// project. For running pods Follow is true so the stream stays open until the container exits.
@@ -672,19 +676,12 @@ func (r *renovateJobManager) CleanupWebhooks(ctx context.Context, job RenovateJo
 	defer lock.Unlock()
 
 	renovateJob, err := r.loadEffectiveJob(ctx, job.Name, job.Namespace)
-	var projectList api.RenovateProjectList
-	var listErr error
-	if err == nil {
-		listErr = r.client.List(ctx, &projectList,
-			client.InNamespace(job.Namespace),
-			client.MatchingLabels{api.LabelRenovateJob: job.Name},
-		)
-	}
 	if err != nil {
-		return fmt.Errorf("failed to load renovate job: %w", err)
+		return abandonUnlessTransient(fmt.Errorf("failed to load renovate job: %w", err))
 	}
-	if listErr != nil {
-		r.logger.Error(listErr, "failed to list RenovateProjects for webhook cleanup")
+	projectList, err := r.listJobProjects(ctx, job)
+	if err != nil {
+		return err
 	}
 
 	removed := make([]string, 0, len(projectList.Items))
@@ -694,8 +691,32 @@ func (r *renovateJobManager) CleanupWebhooks(ctx context.Context, job RenovateJo
 	if len(removed) == 0 {
 		return nil
 	}
-	_, err = r.runWebhookSyncLocked(ctx, renovateJob, job, nil, removed, false)
-	return err
+	failed, err := r.runWebhookSyncLocked(ctx, renovateJob, job, nil, removed, false)
+	if err != nil {
+		return abandonUnlessTransient(err)
+	}
+	var errs []error
+	for _, project := range slices.Sorted(maps.Keys(failed)) {
+		errs = append(errs, fmt.Errorf("%s: %w", project, failed[project]))
+	}
+	return errors.Join(errs...)
+}
+
+// ErrWebhookCleanupAbandoned is wrapped by CleanupWebhooks' error when the
+// webhooks can never be removed: the job's platform token or template is gone,
+// or its webhook settings are invalid.
+var ErrWebhookCleanupAbandoned = errors.New("the webhooks cannot be removed")
+
+// abandonUnlessTransient wraps a failure to set up the cleanup in
+// ErrWebhookCleanupAbandoned, unless it is a Kubernetes API error other than
+// NotFound: a gone Secret or template, or invalid settings, stay that way
+// while the job is being deleted.
+func abandonUnlessTransient(err error) error {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrWebhookCleanupAbandoned, err)
 }
 
 // listJobProjects lists the RenovateProjects of the job.

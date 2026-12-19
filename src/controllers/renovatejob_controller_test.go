@@ -754,7 +754,7 @@ func TestReconcileKeepsWebhookFinalizerWhileAnotherOperationRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected reconcile error: %v", err)
 	}
-	if want := (ctrl.Result{RequeueAfter: 5 * time.Second}); result != want {
+	if want := (ctrl.Result{RequeueAfter: 30 * time.Second}); result != want {
 		t.Errorf("result = %+v, want %+v", result, want)
 	}
 	updated := &api.RenovateJob{}

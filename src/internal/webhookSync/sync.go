@@ -16,6 +16,7 @@ package webhookSync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -45,44 +46,42 @@ type Options struct {
 }
 
 // Sync ensures the operator's webhook exists on every project in desired and
-// removes the operator's webhook from the removed projects. Failures are
-// logged and skipped (fail open): a failed ensure is corrected on the next
-// cycle, a removal that fails is not retried: the orphaned hook is logged and
-// must be cleaned up manually (its deliveries are rejected by the operator).
+// removes the operator's webhooks from the removed projects. Failures are
+// logged and skipped, so one project never holds up the others.
 //
-// The returned map holds the error of every project in desired whose ensure
-// failed, so a caller that cannot rely on drift detection (a forced auth-token
-// push) knows which projects to retry. Removal failures are not part of it.
+// The returned map holds the error of every project whose ensure or removal
+// failed, so the caller decides what to retry: a forced auth-token push the
+// projects it pushed to, the deletion cleanup its removals.
 func Sync(ctx context.Context, logger logr.Logger, client gitProviderClients.GitProviderClient, opts Options, desired []string, removed []string) map[string]error {
 	var wg sync.WaitGroup
 	semaphore := make(chan struct{}, maxConcurrentRequests)
 	var errMu sync.Mutex
 	failed := make(map[string]error)
 
-	run := func(_ string, fn func()) {
+	run := func(project, failure string, fn func() error) {
 		wg.Add(1)
 		semaphore <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-semaphore }()
-			fn()
-		}()
-	}
-
-	for _, project := range desired {
-		run(project, func() {
-			if err := ensureWebhook(ctx, logger, client, opts, project); err != nil {
-				logger.Error(err, "failed to ensure webhook", "repo", project)
+			if err := fn(); err != nil {
+				logger.Error(err, failure, "repo", project)
 				errMu.Lock()
 				failed[project] = err
 				errMu.Unlock()
 			}
+		}()
+	}
+
+	for _, project := range desired {
+		run(project, "failed to ensure webhook", func() error {
+			return ensureWebhook(ctx, logger, client, opts, project)
 		})
 	}
 
 	for _, project := range removed {
-		run(project, func() {
-			removeWebhook(ctx, logger, client, opts.WebhookURL, project)
+		run(project, "failed to remove webhook", func() error {
+			return removeWebhook(ctx, logger, client, opts.WebhookURL, project)
 		})
 	}
 
@@ -193,22 +192,25 @@ func ensureWebhook(ctx context.Context, logger logr.Logger, client gitProviderCl
 }
 
 // removeWebhook deletes the operator's hooks from the project, duplicates
-// included. It matches the same identity as ensureWebhook, so a hook left
-// behind under an earlier base URL is cleaned up rather than orphaned.
-func removeWebhook(ctx context.Context, logger logr.Logger, client gitProviderClients.GitProviderClient, webhookURL, project string) {
+// included, and returns what failed. A project the platform no longer finds
+// has no hooks left to remove.
+func removeWebhook(ctx context.Context, logger logr.Logger, client gitProviderClients.GitProviderClient, webhookURL, project string) error {
 	ours, err := operatorHooks(ctx, client, webhookURL, project)
+	if gitProviderClients.IsNotFound(err) {
+		logger.Info("repo not found, no webhook left to remove", "repo", project)
+		return nil
+	}
 	if err != nil {
-		// The repo may already be gone together with its hooks; anything else
-		// leaves the hook orphaned (harmless: its deliveries are rejected).
-		logger.Error(err, "failed to find the operator's webhooks for removal, they may remain orphaned", "repo", project)
-		return
+		return err
 	}
 
+	var errs []error
 	for _, hook := range ours {
 		if err := client.DeleteRepoWebhook(ctx, project, hook.ID); err != nil {
-			logger.Error(err, "failed to remove webhook, it remains orphaned", "repo", project, "hookID", hook.ID)
+			errs = append(errs, fmt.Errorf("deleting webhook %s: %w", hook.ID, err))
 			continue
 		}
 		logger.Info("removed webhook from repo", "repo", project, "hookID", hook.ID)
 	}
+	return errors.Join(errs...)
 }

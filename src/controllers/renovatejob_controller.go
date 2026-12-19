@@ -3,6 +3,7 @@ package controllers
 import (
 	context "context"
 	stderrors "errors"
+	"fmt"
 	api "renovate-operator/api/v1alpha1"
 	"renovate-operator/github"
 	"renovate-operator/internal/policy"
@@ -13,6 +14,7 @@ import (
 	"renovate-operator/scheduler"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel"
@@ -24,6 +26,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	apitypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -52,6 +55,8 @@ type RenovateJobReconciler struct {
 	GithubApp               github.GithubAppToken
 	Policy                  policy.Policy
 	ClusterTemplatesEnabled bool
+	// Recorder records Events on RenovateJobs; nil records none.
+	Recorder events.EventRecorder
 }
 
 func (r *RenovateJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -110,7 +115,11 @@ func (r *RenovateJobReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
 		}
 
-		r.ensureWebhookCleanupFinalizer(ctx, logger, renovateJob, effectiveJob)
+		// Before anything that can create webhooks: without the finalizer,
+		// deleting the job would leave them behind.
+		if err := r.ensureWebhookCleanupFinalizer(ctx, renovateJob, effectiveJob); err != nil {
+			return ctrl.Result{}, fmt.Errorf("updating the webhook cleanup finalizer: %w", err)
+		}
 		r.resetOrphanedRunning(ctx, renovateJob)
 		if effectiveJob.Spec.GetSuspend() {
 			// The first reconcile after resuming registers it again. The token and
@@ -230,26 +239,24 @@ func missingRequiredSpecFields(spec api.RenovateJobSpec) string {
 	return strings.Join(missing, ", ") + " must be set, on the RenovateJob or on the template it references"
 }
 
-func (r *RenovateJobReconciler) ensureWebhookCleanupFinalizer(ctx context.Context, logger logr.Logger, renovateJob *api.RenovateJob, effectiveJob *api.RenovateJob) {
+func (r *RenovateJobReconciler) ensureWebhookCleanupFinalizer(ctx context.Context, renovateJob *api.RenovateJob, effectiveJob *api.RenovateJob) error {
 	// A dangling templateRef leaves the effective spec unknown; leave the finalizer
 	// as-is rather than guess whether webhook sync is configured.
 	if effectiveJob == nil {
-		return
+		return nil
 	}
 	webhook := effectiveJob.Spec.Webhook
 	syncEnabled := webhook != nil && webhook.Enabled && webhook.Sync != nil && webhook.Sync.Enabled
 
 	if syncEnabled == controllerutil.ContainsFinalizer(renovateJob, api.FinalizerWebhookCleanup) {
-		return
+		return nil
 	}
 	if syncEnabled {
 		controllerutil.AddFinalizer(renovateJob, api.FinalizerWebhookCleanup)
 	} else {
 		controllerutil.RemoveFinalizer(renovateJob, api.FinalizerWebhookCleanup)
 	}
-	if err := r.K8sClient.Update(ctx, renovateJob); err != nil {
-		logger.Error(err, "failed to update webhook cleanup finalizer")
-	}
+	return r.K8sClient.Update(ctx, renovateJob)
 }
 
 func (r *RenovateJobReconciler) handleDeletion(ctx context.Context, logger logr.Logger, renovateJob *api.RenovateJob) (ctrl.Result, error) {
@@ -257,23 +264,62 @@ func (r *RenovateJobReconciler) handleDeletion(ctx context.Context, logger logr.
 		return ctrl.Result{}, nil
 	}
 
-	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
-	err := r.Manager.CleanupWebhooks(ctx, jobId)
-	if stderrors.Is(err, crdManager.ErrWebhookOperationRunning) {
-		// Keep the finalizer and retry soon: the deletion waits on this, and a
-		// retry while the lock is still taken costs nothing.
-		logger.Info("another webhook operation of this job is running, removing its webhooks shortly")
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	// Keep the finalizer while webhooks remain, and try again at a pace a
+	// failing platform can take.
+	if !r.removeWebhooks(ctx, logger, renovateJob) {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	if err != nil {
-		logger.Error(err, "failed to clean up webhooks during deletion, hooks may remain on the platform")
-	}
-
 	controllerutil.RemoveFinalizer(renovateJob, api.FinalizerWebhookCleanup)
 	if err := r.K8sClient.Update(ctx, renovateJob); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// removeWebhooks removes the operator's webhooks from the job's repos and
+// reports whether the webhook cleanup finalizer can go: once they are gone, or
+// once no retry can remove them, recorded in a Warning Event.
+func (r *RenovateJobReconciler) removeWebhooks(ctx context.Context, logger logr.Logger, renovateJob *api.RenovateJob) bool {
+	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
+	err := r.Manager.CleanupWebhooks(ctx, jobId)
+	switch {
+	case err == nil:
+		return true
+	case stderrors.Is(err, crdManager.ErrWebhookOperationRunning):
+		logger.Info("another webhook operation of this job is running, removing its webhooks later")
+		return false
+	case stderrors.Is(err, crdManager.ErrWebhookCleanupAbandoned):
+		// Holding the finalizer would block the deletion, and a namespace
+		// teardown with it, for good.
+		logger.Error(err, "cannot remove the webhooks, leaving them on the platform")
+		r.event(renovateJob, corev1.EventTypeWarning, "WebhookCleanupAbandoned", "RemoveWebhooks",
+			"Webhooks left on the platform: "+err.Error())
+		return true
+	default:
+		logger.Error(err, "failed to remove the webhooks, retrying")
+		r.event(renovateJob, corev1.EventTypeWarning, "WebhookCleanupFailed", "RemoveWebhooks",
+			"Removing webhooks failed, retrying: "+err.Error())
+		return false
+	}
+}
+
+// maxEventNote is the longest note events.k8s.io/v1 accepts.
+const maxEventNote = 1024
+
+// event records an Event on the RenovateJob, cutting the note to the API's
+// limit, between characters: a longer one is rejected and the Event lost.
+func (r *RenovateJobReconciler) event(job *api.RenovateJob, eventType, reason, action, note string) {
+	if r.Recorder == nil {
+		return
+	}
+	if len(note) > maxEventNote {
+		cut := maxEventNote - len("...")
+		for !utf8.RuneStart(note[cut]) {
+			cut--
+		}
+		note = note[:cut] + "..."
+	}
+	r.Recorder.Eventf(job, nil, eventType, reason, action, "%s", note)
 }
 
 func createScheduler(logger logr.Logger, renovateJob *api.RenovateJob, reconciler *RenovateJobReconciler) {

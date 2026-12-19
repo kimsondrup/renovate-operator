@@ -3,6 +3,7 @@ package webhookSync
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -175,13 +176,41 @@ func TestSyncReportsFailedEnsure(t *testing.T) {
 	}
 }
 
-func TestSyncIgnoresFailedRemoval(t *testing.T) {
+// errorTexts turns Sync's failures into comparable strings.
+func errorTexts(failed map[string]error) map[string]string {
+	texts := make(map[string]string, len(failed))
+	for project, err := range failed {
+		texts[project] = err.Error()
+	}
+	return texts
+}
+
+// A failed removal is reported, so the deletion cleanup keeps its finalizer
+// and retries instead of leaving the hook behind.
+func TestSyncReportsFailedRemoval(t *testing.T) {
 	client := newFakeClient()
 	client.hooks["org/old"] = []gitProviderClients.Webhook{{ID: "7", URL: testOpts.WebhookURL}}
 	client.deleteErr = map[string]error{"org/old": fmt.Errorf("forbidden")}
 
-	if failed := Sync(context.Background(), logr.Discard(), client, testOpts, nil, []string{"org/old"}); len(failed) != 0 {
-		t.Fatalf("removal failures are not retried and must not be reported, got %v", failed)
+	failed := Sync(context.Background(), logr.Discard(), client, testOpts, nil, []string{"org/old"})
+	if got, want := errorTexts(failed), map[string]string{"org/old": "deleting webhook 7: forbidden"}; !maps.Equal(got, want) {
+		t.Errorf("failed = %v, want %v", got, want)
+	}
+}
+
+// A repo the platform no longer finds has no hooks left, so its removal
+// succeeds. Reported as a failure, it would hold a deletion forever. Any other
+// listing failure is reported.
+func TestSyncRemovalOfARepoThatIsGoneSucceeds(t *testing.T) {
+	client := newFakeClient()
+	client.listErr = map[string]error{
+		"org/gone":   fmt.Errorf("listing webhooks: %w", &gitProviderClients.StatusError{StatusCode: 404, Body: "not found"}),
+		"org/broken": fmt.Errorf("listing webhooks: %w", &gitProviderClients.StatusError{StatusCode: 500, Body: "oops"}),
+	}
+
+	failed := Sync(context.Background(), logr.Discard(), client, testOpts, nil, []string{"org/gone", "org/broken"})
+	if got, want := errorTexts(failed), map[string]string{"org/broken": "listing webhooks: unexpected status 500: oops"}; !maps.Equal(got, want) {
+		t.Errorf("failed = %v, want %v", got, want)
 	}
 }
 
@@ -362,7 +391,7 @@ func TestSyncRemovalFailureDoesNotPanic(t *testing.T) {
 	client.hooks["org/old"] = []gitProviderClients.Webhook{{ID: "3", URL: testOpts.WebhookURL}}
 	client.deleteErr = map[string]error{"org/old": fmt.Errorf("boom")}
 
-	// the failure is logged; the hook stays orphaned (documented behavior)
+	// the failure is reported (TestSyncReportsFailedRemoval); the hook stays
 	_ = Sync(context.Background(), logr.Discard(), client, testOpts, nil, []string{"org/old"})
 
 	if len(client.hooks["org/old"]) != 1 {
@@ -481,10 +510,13 @@ func TestSyncRemovalContinuesAfterAFailedDelete(t *testing.T) {
 	}
 	client.deleteErrForHook = map[string]error{"3": fmt.Errorf("forbidden")}
 
-	_ = Sync(context.Background(), logr.Discard(), client, testOpts, nil, []string{"org/old"})
+	failed := Sync(context.Background(), logr.Discard(), client, testOpts, nil, []string{"org/old"})
 
 	want := []gitProviderClients.Webhook{{ID: "3", URL: testOpts.WebhookURL}}
 	if got := client.hooks["org/old"]; !slices.Equal(got, want) {
 		t.Errorf("hooks = %+v, want %+v", got, want)
+	}
+	if got, want := errorTexts(failed), map[string]string{"org/old": "deleting webhook 3: forbidden"}; !maps.Equal(got, want) {
+		t.Errorf("failed = %v, want %v", got, want)
 	}
 }

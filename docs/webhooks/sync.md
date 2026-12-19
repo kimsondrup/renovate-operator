@@ -144,8 +144,20 @@ Webhook sync runs automatically at the end of each autodiscovery cycle (controll
 1. The operator takes the projects discovered for the RenovateJob as the desired repo list.
 2. For each repo, it looks for an existing hook belonging to this RenovateJob. A hook is recognised by the platform endpoint path plus the `namespace`/`job` parameters of its delivery URL; the host is deliberately not part of that identity. If no such hook exists, it creates one; if the hook's delivery URL, events or active state drifted from the desired configuration (e.g. the base URL changed, or the hook subscribes to more events than the operator needs), it is updated in place. If the repo has more than one such hook, the extra ones are deleted. The auth token is write-only on every platform and cannot be drift-checked — it is only (re)applied when a hook is created or updated for another reason.
 3. Repos that dropped out of the project list since the previous discovery are cleaned up — the operator deletes its webhook (matched on the same identity) on each of them. Disabling sync removes the operator's webhook from all of the job's repos on the next discovery cycle.
-4. Deleting the RenovateJob triggers the `renovate-operator.mogenius.com/webhook-cleanup` finalizer, which removes the operator's webhooks from all of the job's repos. Cleanup is best effort: a failure never blocks deletion (e.g. when the platform secret is already gone). If the operator is still working on the job's webhooks, deletion waits until it is done.
-5. Ensure failures (e.g. missing permission to manage webhooks) are logged and retried on the next cycle; they never block discovery. A **removal** that fails is not retried — the orphaned hook is logged and must be removed manually (harmless otherwise: its deliveries are rejected by the operator).
+4. Deleting the RenovateJob triggers the `renovate-operator.mogenius.com/webhook-cleanup` finalizer, which removes the operator's webhooks from all of the job's repos. See [Deleting a RenovateJob](#deleting-a-renovatejob) for what happens when removal fails.
+5. Ensure failures (e.g. missing permission to manage webhooks) are logged and retried on the next cycle; they never block discovery. When a repo drops out of the project list, a **removal** that fails is not retried — the orphaned hook is logged and must be removed manually (harmless otherwise: its deliveries are rejected by the operator).
+
+## Deleting a RenovateJob
+
+The RenovateJob stays until its webhooks are removed. If removing them fails, for example because the platform is down or the bot lost permission to manage webhooks, the operator records a `WebhookCleanupFailed` Warning event on the RenovateJob and keeps trying:
+
+```sh
+kubectl get events -n <namespace> --field-selector involvedObject.name=<renovatejob>
+```
+
+When the webhooks can never be removed, because the Secret with the platform token or the template the job uses is gone, as in a namespace teardown, the operator gives up, records a `WebhookCleanupAbandoned` Warning event naming what was left, and lets the deletion finish.
+
+To let a deletion through without removing the webhooks, delete `renovate-operator.mogenius.com/webhook-cleanup` from the RenovateJob's finalizers, for example with `kubectl edit renovatejob <name> -n <namespace>`, and remove the hooks on the platform yourself.
 
 ## Permissions
 

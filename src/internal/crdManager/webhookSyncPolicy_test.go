@@ -31,6 +31,10 @@ type recordingProvider struct {
 	hooks   map[string][]gitProviderClients.Webhook
 	// updateErr fails UpdateRepoWebhook for the given project.
 	updateErr map[string]error
+	// listErr and deleteErr fail ListRepoWebhooks and DeleteRepoWebhook for
+	// the given project.
+	listErr   map[string]error
+	deleteErr map[string]error
 }
 
 func (p *recordingProvider) GetRepositoryInfo(context.Context, string) (gitProviderClients.RepositoryInfo, error) {
@@ -41,6 +45,9 @@ func (p *recordingProvider) ListRepoWebhooks(_ context.Context, project string) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.listed = append(p.listed, project)
+	if err := p.listErr[project]; err != nil {
+		return nil, err
+	}
 	return p.hooks[project], nil
 }
 
@@ -64,6 +71,9 @@ func (p *recordingProvider) UpdateRepoWebhook(_ context.Context, project string,
 func (p *recordingProvider) DeleteRepoWebhook(_ context.Context, project string, _ string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.deleteErr[project]; err != nil {
+		return err
+	}
 	p.deleted = append(p.deleted, project)
 	return nil
 }

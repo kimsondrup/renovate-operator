@@ -1010,6 +1010,7 @@ func main() {
 		GithubApp:               githubAppToken,
 		Policy:                  guardRails,
 		ClusterTemplatesEnabled: config.GetValue("CLUSTER_TEMPLATES_ENABLED") != "false",
+		Recorder:                mgr.GetEventRecorder("renovate-operator"),
 	}).SetupWithManager(mgr)
 	assert.NoError(err, "failed to setup manager")
 
