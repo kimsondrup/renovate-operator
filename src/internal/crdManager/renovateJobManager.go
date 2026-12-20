@@ -483,9 +483,10 @@ var ErrWebhookOperationRunning = errors.New("another webhook operation of this j
 // operation before it left. Other Kubernetes writes stay outside it. A new
 // operation also goes into webhookOperations in webhookLock_test.go.
 //
-// The lock exists in this process only. Locks are never removed from the map:
-// one small mutex per job, and removing one that a caller is about to take
-// would let two run.
+// The lock exists in this process only; ensureWebhook deletes a duplicate made
+// despite it, for example during a leader handover. Locks are never removed
+// from the map: one small mutex per job, and removing one that a caller is
+// about to take would let two run.
 func (r *renovateJobManager) webhookLock(job RenovateJobIdentifier) *sync.Mutex {
 	lock, _ := r.webhookLocks.LoadOrStore(job, &sync.Mutex{})
 	return lock.(*sync.Mutex)
