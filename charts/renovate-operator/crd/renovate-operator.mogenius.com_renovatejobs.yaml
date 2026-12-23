@@ -5141,6 +5141,28 @@ spec:
                   Set the key of the platform in provider.name.
                 minProperties: 1
                 properties:
+                  github:
+                    description: |-
+                      Installation tokens of the GitHub App in githubAppReference. Each executor
+                      run's token reaches only the repository that run renovates.
+                    properties:
+                      read:
+                        description: |-
+                          Which other repositories the runs may read, for example shared presets,
+                          through a second token that can only read. Unset: every repository the App
+                          is installed on. Set but empty (read: {}): none.
+                        properties:
+                          repositories:
+                            description: Repositories as owner/name. The owner is
+                              the account the App is installed on.
+                            items:
+                              maxLength: 140
+                              pattern: ^[^/\s]+/[^/\s]+$
+                              type: string
+                            maxItems: 100
+                            type: array
+                        type: object
+                    type: object
                   gitlab:
                     description: |-
                       GitLab fine-grained personal access tokens. Each executor run's token can
@@ -6305,6 +6327,9 @@ spec:
             - message: runTokens.gitlab requires provider.name gitlab
               rule: '!has(self.runTokens) || !has(self.runTokens.gitlab) || !has(self.provider)
                 || self.provider.name.lowerAscii() == ''gitlab'''
+            - message: runTokens.github requires provider.name github
+              rule: '!has(self.runTokens) || !has(self.runTokens.github) || !has(self.provider)
+                || self.provider.name.lowerAscii() == ''github'''
           status:
             description: RenovateJobStatus defines the observed state of RenovateJob
             properties:

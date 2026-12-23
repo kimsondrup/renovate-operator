@@ -16,6 +16,7 @@ import (
 // RenovateJobSpec defines the desired state of RenovateJob
 // +kubebuilder:validation:XValidation:rule="!has(self.githubAppReference) || !has(self.provider) || self.provider.name.lowerAscii() == 'github'",message="githubAppReference requires provider.name github"
 // +kubebuilder:validation:XValidation:rule="!has(self.runTokens) || !has(self.runTokens.gitlab) || !has(self.provider) || self.provider.name.lowerAscii() == 'gitlab'",message="runTokens.gitlab requires provider.name gitlab"
+// +kubebuilder:validation:XValidation:rule="!has(self.runTokens) || !has(self.runTokens.github) || !has(self.provider) || self.provider.name.lowerAscii() == 'github'",message="runTokens.github requires provider.name github"
 type RenovateJobSpec struct {
 	// TemplateRef inherits shared configuration from a RenovateJobTemplate (in the
 	// same namespace) or a cluster-scoped ClusterRenovateJobTemplate. Fields set on
@@ -578,6 +579,7 @@ func (in *RenovateJobSpec) DeepCopyInto(out *RenovateJobSpec) {
 		*out.GithubAppReference = *in.GithubAppReference
 	}
 	out.RunTokens.Gitlab = in.RunTokens.Gitlab.DeepCopy()
+	out.RunTokens.Github = in.RunTokens.Github.DeepCopy()
 	if in.RuntimeClassName != nil {
 		out.RuntimeClassName = new(string)
 		*out.RuntimeClassName = *in.RuntimeClassName

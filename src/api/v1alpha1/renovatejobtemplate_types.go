@@ -181,6 +181,9 @@ func MergeTemplateSpec(base, overlay RenovateJobSpec) RenovateJobSpec {
 	if ov.RunTokens.Gitlab != nil {
 		merged.RunTokens.Gitlab = ov.RunTokens.Gitlab
 	}
+	if ov.RunTokens.Github != nil {
+		merged.RunTokens.Github = ov.RunTokens.Github
+	}
 	if ov.RuntimeClassName != nil {
 		merged.RuntimeClassName = ov.RuntimeClassName
 	}

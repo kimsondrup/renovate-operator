@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -87,5 +88,28 @@ func TestUnsetRunTokensAreOmitted(t *testing.T) {
 	}
 	if strings.Contains(string(spec)+string(status), "runTokens") {
 		t.Errorf("got spec %s and status %s, want neither to name runTokens", spec, status)
+	}
+}
+
+// Fails if a template's runTokens.github does not reach a RenovateJob that sets
+// none, if the job's own does not win, or if a copy shares the list of
+// repositories with its original.
+func TestGithubRunTokensAreMergedAndCopied(t *testing.T) {
+	template := RenovateJobSpec{RunTokens: RunTokens{Github: &GithubRunTokens{Read: &GithubReadTargets{Repositories: []string{"me/presets"}}}}}
+	if got := MergeTemplateSpec(template, RenovateJobSpec{}); !reflect.DeepEqual(got.RunTokens, template.RunTokens) {
+		t.Errorf("a job without runTokens gets %+v, want the template's", got.RunTokens)
+	}
+	own := RenovateJobSpec{RunTokens: RunTokens{Github: &GithubRunTokens{Read: &GithubReadTargets{}}}}
+	if got := MergeTemplateSpec(template, own); !reflect.DeepEqual(got.RunTokens, own.RunTokens) {
+		t.Errorf("a job with its own runTokens gets %+v, want its own", got.RunTokens)
+	}
+
+	c := template.DeepCopy()
+	if !reflect.DeepEqual(c.RunTokens, template.RunTokens) {
+		t.Errorf("the copy has %+v, want the original's", c.RunTokens)
+	}
+	c.RunTokens.Github.Read.Repositories[0] = "me/changed"
+	if got := template.RunTokens.Github.Read.Repositories[0]; got != "me/presets" {
+		t.Errorf("changing the copy changed the original to %q", got)
 	}
 }

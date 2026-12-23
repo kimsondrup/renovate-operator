@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,6 +19,45 @@ type RunTokens struct {
 	// change only the project that run renovates.
 	// +optional
 	Gitlab *GitlabRunTokens `json:"gitlab,omitempty"`
+	// Installation tokens of the GitHub App in githubAppReference. Each executor
+	// run's token reaches only the repository that run renovates.
+	// +optional
+	Github *GithubRunTokens `json:"github,omitempty"`
+}
+
+// GithubRunTokens makes the operator create an installation token of the
+// GitHub App for every Renovate run, instead of giving every run a token for
+// all of the App's repositories. An executor run's token has the App's
+// permissions, on the repository that run renovates only.
+type GithubRunTokens struct {
+	// Which other repositories the runs may read, for example shared presets,
+	// through a second token that can only read. Unset: every repository the App
+	// is installed on. Set but empty (read: {}): none.
+	// +optional
+	Read *GithubReadTargets `json:"read,omitempty"`
+}
+
+// GithubReadTargets lists the repositories the runs may read, besides the
+// renovated one.
+type GithubReadTargets struct {
+	// Repositories as owner/name. The owner is the account the App is installed on.
+	// +optional
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:items:MaxLength=140
+	// +kubebuilder:validation:items:Pattern=`^[^/\s]+/[^/\s]+$`
+	Repositories []string `json:"repositories,omitempty"`
+}
+
+// DeepCopy returns a deep copy of the GithubRunTokens.
+func (in *GithubRunTokens) DeepCopy() *GithubRunTokens {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.Read != nil {
+		out.Read = &GithubReadTargets{Repositories: slices.Clone(in.Read.Repositories)}
+	}
+	return &out
 }
 
 // RunTokensStatus is what the operator knows about the tokens it creates per

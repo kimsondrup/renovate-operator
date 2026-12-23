@@ -50,6 +50,9 @@ const (
 	// LabelValueComponentGitlabToken marks the generated Secret holding the
 	// GitLab token of one Renovate run.
 	LabelValueComponentGitlabToken = "gitlab-token"
+	// LabelValueComponentGithubToken marks the generated Secret holding the
+	// tokens of one run with spec.runTokens.github.
+	LabelValueComponentGithubToken = "github-token"
 )
 
 // FinalizerWebhookCleanup marks RenovateJobs whose synced webhooks must be
