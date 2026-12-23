@@ -4,6 +4,8 @@ The native approach lets the operator manage the GitHub App token lifecycle dire
 
 If you haven't created your GitHub App yet: [GitHub App Setup](./github-app-setup.md)
 
+Want each run to get tokens that can only change the repository it renovates? See [GitHub App — A Token per Run](./github-run-tokens.md).
+
 Looking for the ESO-based approach instead? [GitHub App — External Secrets Operator](./github-app-eso.md)
 
 ---

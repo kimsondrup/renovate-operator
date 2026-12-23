@@ -14,6 +14,7 @@ src/
 ├── controllers/         # controller-runtime reconciliation loop
 ├── github/              # GitHub App secret naming helpers
 ├── gitlabClient/        # GitLab API client factory
+├── githubTokens/        # per-run GitHub App installation tokens (spec.runTokens.github)
 ├── gitlabTokens/        # per-run GitLab fine-grained tokens: mint, record, revoke (spec.runTokens.gitlab)
 ├── gitProviderClients/  # Git provider abstraction
 │   ├── factory/         # creates the right provider from job.Spec.Provider
@@ -34,6 +35,7 @@ src/
 │   ├── types/           # shared internal types
 │   └── utils/           # platform endpoints, job naming helpers
 ├── metricStore/         # Prometheus metrics
+├── runTokens/           # what per-run tokens share across platforms; picks the platform's minter
 ├── scheduler/           # cron scheduling wrapper
 ├── static/              # frontend assets (components/, css/, js/, pages/)
 ├── ui/                  # web UI server, auth (OIDC, GitHub OAuth), API endpoints
