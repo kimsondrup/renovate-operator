@@ -9,9 +9,9 @@ import (
 
 	api "renovate-operator/api/v1alpha1"
 	"renovate-operator/config"
-	"renovate-operator/gitlabTokens"
 	"renovate-operator/health"
 	"renovate-operator/metricStore"
+	"renovate-operator/runTokens"
 
 	crdManager "renovate-operator/internal/crdManager"
 	"renovate-operator/internal/logStore"
@@ -60,7 +60,7 @@ type renovateExecutor struct {
 	logStore  logStore.LogStore
 	logReader podLogs.PodLogReader
 	policy    policy.Policy
-	gitlab    gitlabTokens.Minter
+	tokens    runTokens.Minter
 }
 
 type executionOptions struct {
@@ -70,7 +70,7 @@ type executionOptions struct {
 func NewRenovateExecutor(scheme *runtime.Scheme, manager crdManager.RenovateJobManager, client client.Client, logger logr.Logger, health health.HealthCheck, ls logStore.LogStore, lr podLogs.PodLogReader, p policy.Policy, opts ...Option) RenovateExecutor {
 	o := applyOptions(opts)
 	return &renovateExecutor{
-		gitlab:    o.gitlab,
+		tokens:    o.tokens,
 		client:    client,
 		scheme:    scheme,
 		manager:   manager,
@@ -386,10 +386,10 @@ func (e *renovateExecutor) acceptedCandidates(ctx context.Context, renovateJobs 
 			continue
 		}
 
-		// A job whose runs get their own GitLab token waits until the operator
+		// A job whose runs get their own token waits until the operator
 		// can create them; its projects stay queued meanwhile.
-		if gitlabTokens.Enabled(renovateJob) && (e.gitlab == nil || !gitlabTokens.Ready(renovateJob)) {
-			log.FromContext(ctx).V(1).Info("skipping RenovateJob whose GitLab credentials are not ready",
+		if runTokens.Enabled(renovateJob) && (e.tokens == nil || !runTokens.Ready(renovateJob)) {
+			log.FromContext(ctx).V(1).Info("skipping RenovateJob whose credentials are not ready",
 				"renovateJob", renovateJob.Name, "namespace", renovateJob.Namespace)
 			continue
 		}
@@ -442,8 +442,8 @@ func (e *renovateExecutor) dispatchScheduled(ctx context.Context, renovateJobs [
 		return candidates[i].jobOldestWait.Before(candidates[j].jobOldestWait)
 	})
 
-	// Pick what this tick dispatches first. Runs that need no GitLab token start
-	// at once, so a slow GitLab does not hold them up. The tokens of the others
+	// Pick what this tick dispatches first. Runs that need no token start
+	// at once, so a slow platform does not hold them up. The tokens of the others
 	// are created in parallel: at most maxParallelMints, all at once, so no
 	// token waits long for its Job, see gitlabTokens' grace period.
 	var ready, needToken []scheduledCandidate
@@ -460,7 +460,7 @@ func (e *renovateExecutor) dispatchScheduled(ctx context.Context, renovateJobs [
 		if perJobRunning[key] >= int(candidate.renovateJob.Spec.Parallelism) {
 			continue
 		}
-		if !gitlabTokens.Enabled(candidate.renovateJob) {
+		if !runTokens.Enabled(candidate.renovateJob) {
 			ready = append(ready, candidate)
 		} else if len(needToken) < maxParallelMints {
 			needToken = append(needToken, candidate)
@@ -472,7 +472,7 @@ func (e *renovateExecutor) dispatchScheduled(ctx context.Context, renovateJobs [
 	}
 
 	for _, candidate := range ready {
-		if _, err := e.startRun(ctx, candidate, gitlabTokens.Prepared{}); err != nil {
+		if _, err := e.startRun(ctx, candidate, runTokens.Prepared{}); err != nil {
 			return err
 		}
 	}
@@ -499,7 +499,7 @@ func (e *renovateExecutor) dispatchScheduled(ctx context.Context, renovateJobs [
 // startRun creates the Job of a picked project's run and moves the project to
 // Running. It reports whether it created the Job, also when it then fails, and
 // creates none for a project that is no longer queued.
-func (e *renovateExecutor) startRun(ctx context.Context, candidate scheduledCandidate, token gitlabTokens.Prepared) (created bool, err error) {
+func (e *renovateExecutor) startRun(ctx context.Context, candidate scheduledCandidate, token runTokens.Prepared) (created bool, err error) {
 	renovateJob := candidate.renovateJob
 	project := candidate.project
 	jobId := crdManager.RenovateJobIdentifier{Name: renovateJob.Name, Namespace: renovateJob.Namespace}
@@ -532,7 +532,7 @@ func (e *renovateExecutor) startRun(ctx context.Context, candidate scheduledCand
 		withCarrier(carrier),
 		withRedisSecret(redisSecretName),
 		withExecutionOptions(renovateProject.Status.ExecutionOptions),
-		withGitlabToken(token.SecretName, token.TokenID),
+		withRunToken(token.SecretName, token.TokenID),
 	)
 
 	if err := controllerutil.SetControllerReference(&renovateProject, k8sJob, e.scheme); err != nil {
@@ -549,10 +549,10 @@ func (e *renovateExecutor) startRun(ctx context.Context, candidate scheduledCand
 		return false, fmt.Errorf("failed to create RenovateJob for project %s: %w", project.Name, err)
 	}
 
-	if e.gitlab != nil {
+	if e.tokens != nil {
 		// A failed hand-over leaves the Secret with the RenovateProject; it is
 		// deleted when the token is revoked.
-		if err := e.gitlab.HandOver(ctx, token.SecretName, k8sJob); err != nil {
+		if err := e.tokens.HandOver(ctx, token.SecretName, k8sJob); err != nil {
 			log.FromContext(ctx).Error(err, "failed to hand the token Secret to its Job", "job", k8sJob.Name)
 		}
 	}

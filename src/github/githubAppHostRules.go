@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,6 +52,7 @@ type hostRule struct {
 	MatchHost string `json:"matchHost"`
 	HostType  string `json:"hostType"`
 	Token     string `json:"token"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
 }
 
 type hostRulesConfig struct {
@@ -93,6 +96,46 @@ func HostRulesConfigTokens(githubApi string, config []byte, accounts []string) m
 		}
 	}
 	return tokens
+}
+
+// datasourceHostTypes are the Renovate hostTypes that look up versions and
+// changelogs over GraphQL, whose URL does not name the repository.
+var datasourceHostTypes = []string{"github-tags", "github-releases", "github-release-attachments", "github-digest", "github-changelog"}
+
+// BuildRunHostRulesConfig renders the hostRules of a run that has a token of
+// its own and one that can only read: readToken is for reading other
+// repositories, runToken for everything on repository, "" for a run without
+// one. Renovate uses its RENOVATE_TOKEN where no rule matches, so for every
+// other write.
+func BuildRunHostRulesConfig(githubApi, repository, runToken, readToken string) ([]byte, error) {
+	api := strings.TrimRight(githubApi, "/")
+	root, err := url.Parse(api)
+	if err != nil {
+		return nil, fmt.Errorf("parsing the GitHub endpoint: %w", err)
+	}
+	rules := []hostRule{{MatchHost: api + "/repos/", HostType: "github", Token: readToken, ReadOnly: true}}
+	if repository != "" {
+		rules = append(rules, hostRule{MatchHost: apiMatchHost(api, repository), HostType: "github", Token: runToken})
+	}
+	for _, hostType := range datasourceHostTypes {
+		rules = append(rules, hostRule{MatchHost: root.Scheme + "://" + root.Host + "/", HostType: hostType, Token: readToken})
+	}
+	return json.Marshal(hostRulesConfig{HostRules: rules})
+}
+
+// TokensIn returns the distinct tokens in a config rendered by this package.
+func TokensIn(config []byte) ([]string, error) {
+	var cfg hostRulesConfig
+	if err := json.Unmarshal(config, &cfg); err != nil {
+		return nil, fmt.Errorf("parsing host rules: %w", err)
+	}
+	var tokens []string
+	for _, rule := range cfg.HostRules {
+		if !slices.Contains(tokens, rule.Token) {
+			tokens = append(tokens, rule.Token)
+		}
+	}
+	return tokens, nil
 }
 
 func apiMatchHost(api, login string) string {

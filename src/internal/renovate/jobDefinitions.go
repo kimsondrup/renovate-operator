@@ -7,6 +7,7 @@ import (
 	api "renovate-operator/api/v1alpha1"
 	"renovate-operator/config"
 	"renovate-operator/github"
+	"renovate-operator/githubTokens"
 	"renovate-operator/internal/policy"
 	"renovate-operator/internal/utils"
 	"strconv"
@@ -28,23 +29,23 @@ type jobBuildConfig struct {
 	redisSecretName  string
 	carrier          propagation.MapCarrier
 	executionOptions *api.RenovateExecutionOptions
-	// gitlabTokenSecretName is the Secret holding this run's own GitLab token
-	// (spec.runTokens.gitlab). Mounted last so its RENOVATE_TOKEN wins.
-	gitlabTokenSecretName string
-	gitlabTokenID         int64
+	// tokenSecretName is the Secret holding this run's own token
+	// (spec.runTokens). Mounted last so its RENOVATE_TOKEN wins.
+	tokenSecretName string
+	tokenID         int64
 }
 
-func withGitlabToken(secretName string, tokenID int64) jobBuildOpt {
+func withRunToken(secretName string, tokenID int64) jobBuildOpt {
 	return func(c *jobBuildConfig) {
-		c.gitlabTokenSecretName = secretName
-		c.gitlabTokenID = tokenID
+		c.tokenSecretName = secretName
+		c.tokenID = tokenID
 	}
 }
 
 // annotateRunToken records on the Job which token it runs with, so the end of
 // the run revokes exactly that token.
 func annotateRunToken(job *batchv1.Job, cfg *jobBuildConfig) {
-	if cfg.gitlabTokenID == 0 {
+	if cfg.tokenID == 0 {
 		return
 	}
 	// a copy, since the map may be the RenovateJob spec's own
@@ -52,19 +53,19 @@ func annotateRunToken(job *batchv1.Job, cfg *jobBuildConfig) {
 	if annotations == nil {
 		annotations = map[string]string{}
 	}
-	annotations[api.RunTokenIDAnnotationKey] = strconv.FormatInt(cfg.gitlabTokenID, 10)
+	annotations[api.RunTokenIDAnnotationKey] = strconv.FormatInt(cfg.tokenID, 10)
 	job.Annotations = annotations
 }
 
-// runTokenEnvFrom appends the run's own GitLab token Secret, if any, after
+// runTokenEnvFrom appends the run's own token Secret, if any, after
 // every other source, since the last source wins for a duplicate key.
 func runTokenEnvFrom(envFrom []v1.EnvFromSource, cfg *jobBuildConfig) []v1.EnvFromSource {
-	if cfg.gitlabTokenSecretName == "" {
+	if cfg.tokenSecretName == "" {
 		return envFrom
 	}
 	return append(envFrom, v1.EnvFromSource{
 		SecretRef: &v1.SecretEnvSource{
-			LocalObjectReference: v1.LocalObjectReference{Name: cfg.gitlabTokenSecretName},
+			LocalObjectReference: v1.LocalObjectReference{Name: cfg.tokenSecretName},
 		},
 	})
 }
@@ -123,7 +124,8 @@ func newDiscoveryJob(job *api.RenovateJob, opts ...jobBuildOpt) *batchv1.Job {
 		envFromSecrets = append(envFromSecrets, job.Spec.ExtraEnvFrom...)
 	}
 
-	if job.Spec.GithubAppReference != nil {
+	// With its own token, a run never gets the App's full one.
+	if job.Spec.GithubAppReference != nil && job.Spec.RunTokens.Github == nil {
 		envFromSecrets = append(envFromSecrets, v1.EnvFromSource{
 			SecretRef: &v1.SecretEnvSource{
 				Name: github.GetNameForGithubAppSecret(job),
@@ -132,7 +134,7 @@ func newDiscoveryJob(job *api.RenovateJob, opts ...jobBuildOpt) *batchv1.Job {
 	}
 	envFromSecrets = runTokenEnvFrom(envFromSecrets, cfg)
 
-	volumes, volumeMounts := getVolumeAndMounts(job)
+	volumes, volumeMounts := getVolumeAndMounts(job, cfg.tokenSecretName)
 
 	discoveryCmd := `BASE_DIR="${RENOVATE_BASE_DIR:-/tmp}"
 renovate --autodiscover --write-discovered-repos "$BASE_DIR/repos.json" >> "$BASE_DIR/logs.json" 2>&1 ||
@@ -212,7 +214,8 @@ func newRenovateJob(job *api.RenovateJob, project string, opts ...jobBuildOpt) *
 		envFromSecrets = append(envFromSecrets, job.Spec.ExtraEnvFrom...)
 	}
 
-	if job.Spec.GithubAppReference != nil {
+	// With its own token, a run never gets the App's full one.
+	if job.Spec.GithubAppReference != nil && job.Spec.RunTokens.Github == nil {
 		envFromSecrets = append(envFromSecrets, v1.EnvFromSource{
 			SecretRef: &v1.SecretEnvSource{
 				Name: github.GetNameForGithubAppSecret(job),
@@ -221,7 +224,7 @@ func newRenovateJob(job *api.RenovateJob, project string, opts ...jobBuildOpt) *
 	}
 	envFromSecrets = runTokenEnvFrom(envFromSecrets, cfg)
 
-	volumes, volumeMounts := getVolumeAndMounts(job)
+	volumes, volumeMounts := getVolumeAndMounts(job, cfg.tokenSecretName)
 
 	command := []string{"renovate"}
 	args := []string{"--autodiscover=false", project}
@@ -332,7 +335,7 @@ func getDefaultEnvVars(job *api.RenovateJob, redisSecretName string) []v1.EnvVar
 		})
 	}
 
-	if hostRulesSecretName(job) != "" {
+	if hostRulesSource(job, "") != nil {
 		predefinedEnvVars = append(predefinedEnvVars, v1.EnvVar{
 			Name:  policy.AdditionalConfigFileEnvVar,
 			Value: hostRulesMountPath + "/" + github.HostRulesConfigFileKey,
@@ -714,7 +717,7 @@ func traceCarrierEnvVars(carrier propagation.MapCarrier) []v1.EnvVar {
 	return envs
 }
 
-func getVolumeAndMounts(job *api.RenovateJob) ([]v1.Volume, []v1.VolumeMount) {
+func getVolumeAndMounts(job *api.RenovateJob, tokenSecretName string) ([]v1.Volume, []v1.VolumeMount) {
 	volumes := []v1.Volume{}
 	volumeMounts := []v1.VolumeMount{}
 
@@ -769,17 +772,11 @@ func getVolumeAndMounts(job *api.RenovateJob) ([]v1.Volume, []v1.VolumeMount) {
 		})
 	}
 
-	if name := hostRulesSecretName(job); name != "" {
+	if source := hostRulesSource(job, tokenSecretName); source != nil {
 		volumes = append(volumes, v1.Volume{
 			Name: hostRulesVolumeName,
 			VolumeSource: v1.VolumeSource{
-				// Optional, so a missing Secret fails the run instead of
-				// blocking the pod in ContainerCreating.
-				Secret: &v1.SecretVolumeSource{
-					SecretName: name,
-					Items:      []v1.KeyToPath{{Key: github.HostRulesConfigFileKey, Path: github.HostRulesConfigFileKey}},
-					Optional:   new(true),
-				},
+				Secret: source,
 			},
 		})
 		volumeMounts = append(volumeMounts, v1.VolumeMount{
@@ -799,13 +796,26 @@ func getVolumeAndMounts(job *api.RenovateJob) ([]v1.Volume, []v1.VolumeMount) {
 	return volumes, volumeMounts
 }
 
-// hostRulesSecretName returns the Secret holding the job's shared hostRules
-// config file, or "" when the job has none.
-func hostRulesSecretName(job *api.RenovateJob) string {
-	if job.Spec.GithubAppReference == nil {
-		return ""
+// hostRulesSource returns where the additional config file with hostRules comes
+// from: the run's own token Secret with spec.runTokens.github, or the Secret a
+// GitHubAppInstallationSet shares. Nil when the job has none.
+func hostRulesSource(job *api.RenovateJob, tokenSecretName string) *v1.SecretVolumeSource {
+	var name, key string
+	switch ref := job.Spec.GithubAppReference; {
+	case job.Spec.RunTokens.Github != nil:
+		name, key = tokenSecretName, githubTokens.HostRulesKey
+	case ref != nil && ref.HostRulesSecretName != "":
+		name, key = ref.HostRulesSecretName, github.HostRulesConfigFileKey
+	default:
+		return nil
 	}
-	return job.Spec.GithubAppReference.HostRulesSecretName
+	return &v1.SecretVolumeSource{
+		SecretName: name,
+		Items:      []v1.KeyToPath{{Key: key, Path: github.HostRulesConfigFileKey}},
+		// A missing Secret then fails the run instead of blocking the pod in
+		// ContainerCreating.
+		Optional: new(true),
+	}
 }
 
 func getScratchVolumePath(scratch *api.RenovateJobScratchVolume) string {

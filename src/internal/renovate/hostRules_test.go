@@ -7,6 +7,7 @@ import (
 	"renovate-operator/github"
 	"renovate-operator/internal/policy"
 
+	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -79,5 +80,36 @@ func TestJobDefinitions_HostRulesKeepUserHostRulesEnv(t *testing.T) {
 	}
 	if !hasEnv(pod.Containers[0].Env, policy.AdditionalConfigFileEnvVar, hostRulesMountPath+"/"+github.HostRulesConfigFileKey) {
 		t.Error("the shared hostRules must be mounted next to the user's RENOVATE_HOST_RULES")
+	}
+}
+
+// Fails if a pod whose run has its own GitHub tokens also gets the App's full
+// token, or misses its own token or the rules that go with it.
+func TestJobDefinitions_ARunWithItsOwnGithubTokensGetsOnlyThose(t *testing.T) {
+	job := hostRulesJob("")
+	job.Spec.RunTokens.Github = &api.GithubRunTokens{}
+	for name, k8sJob := range map[string]*batchv1.Job{
+		"discovery": newDiscoveryJob(job, withRunToken("rj-github-token-5", 5)),
+		"executor":  newRenovateJob(job, "org/repo", withRunToken("rj-github-token-5", 5)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := k8sJob.Spec.Template.Spec
+			wantFrom := []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "rj-github-token-5"}}}}
+			if d := cmp.Diff(wantFrom, pod.Containers[0].EnvFrom); d != "" {
+				t.Errorf("envFrom (-want +got):\n%s", d)
+			}
+			wantVolume := &corev1.Volume{Name: "renovate-host-rules", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName: "rj-github-token-5", Items: []corev1.KeyToPath{{Key: "RUN_HOST_RULES", Path: "host-rules.json"}}, Optional: new(true),
+			}}}
+			if d := cmp.Diff(wantVolume, find(pod.Volumes, byName[corev1.Volume](hostRulesVolumeName))); d != "" {
+				t.Errorf("hostRules volume (-want +got):\n%s", d)
+			}
+			if !hasEnv(pod.Containers[0].Env, "RENOVATE_ADDITIONAL_CONFIG_FILE", "/etc/renovate-operator/host-rules/host-rules.json") {
+				t.Errorf("Renovate is not given the hostRules: %v", pod.Containers[0].Env)
+			}
+			if got := k8sJob.Annotations["renovate-operator.mogenius.com/run-token-id"]; got != "5" {
+				t.Errorf("the Job records token %q, want 5", got)
+			}
+		})
 	}
 }

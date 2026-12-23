@@ -1210,7 +1210,7 @@ func TestFinalizeEndsTheTokensOfAJobThatNoLongerUsesThem(t *testing.T) {
 	}
 
 	for _, tc := range prepares {
-		const want = "the RenovateJob cannot get GitLab tokens at the moment: its tokens have been ended"
+		const want = "the RenovateJob cannot get tokens for its runs at the moment: its tokens have been ended"
 		if err := tc.prepare(ctx, h.m, before); !errors.Is(err, ErrNotReady) || err.Error() != want {
 			t.Errorf("%s after Finalize: %v, want %q", tc.name, err, want)
 		}

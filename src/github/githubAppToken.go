@@ -90,7 +90,7 @@ func (g *githubappToken) EnsureToken(ctx context.Context, job *api.RenovateJob) 
 		g.logger.Info("creating github app token", "job", job.Fullname())
 	}
 
-	appID, installID, pemStr, githubApi, err := g.readJobCredentials(ctx, job)
+	appID, installID, pemStr, githubApi, err := ReadAppCredentials(ctx, g.client, g.policy, job)
 	if err != nil {
 		return err
 	}
@@ -117,18 +117,20 @@ func (g *githubappToken) EnsureToken(ctx context.Context, job *api.RenovateJob) 
 	return err
 }
 
-func (g *githubappToken) readJobCredentials(ctx context.Context, job *api.RenovateJob) (appID, installID, pemStr, githubApi string, err error) {
+// ReadAppCredentials reads the job's GitHub App credentials live from the Secret
+// in spec.githubAppReference.
+func ReadAppCredentials(ctx context.Context, c client.Client, p policy.Policy, job *api.RenovateJob) (appID, installID, pemStr, githubApi string, err error) {
 	if job.Spec.GithubAppReference == nil {
 		return "", "", "", "", fmt.Errorf("github App Reference needs to be defined")
 	}
 
 	ref := job.Spec.GithubAppReference
 	secret := &corev1.Secret{}
-	if err = g.client.Get(ctx, types.NamespacedName{Name: ref.SecretName, Namespace: job.Namespace}, secret); err != nil {
+	if err = c.Get(ctx, types.NamespacedName{Name: ref.SecretName, Namespace: job.Namespace}, secret); err != nil {
 		return "", "", "", "", fmt.Errorf("failed to get github app secret %s: %w", ref.SecretName, err)
 	}
 
-	if err = g.policy.ValidateReferencedSecret(secret); err != nil {
+	if err = p.ValidateReferencedSecret(secret); err != nil {
 		metricStore.IncPolicyDenial(ctx, "secret_ref")
 		return "", "", "", "", err
 	}
@@ -152,7 +154,7 @@ func (g *githubappToken) readJobCredentials(ctx context.Context, job *api.Renova
 
 func (g *githubappToken) CreateGithubAppTokenFromJob(job *api.RenovateJob) (string, error) {
 	ctx := context.Background()
-	appID, installID, pemStr, githubApi, err := g.readJobCredentials(ctx, job)
+	appID, installID, pemStr, githubApi, err := ReadAppCredentials(ctx, g.client, g.policy, job)
 	if err != nil {
 		return "", err
 	}
@@ -165,28 +167,53 @@ func (g *githubappToken) CreateGithubAppToken(appID, installationID, pemString, 
 	return token, err
 }
 
-// createGithubAppTokenDetailed mints an installation token. Without
-// permissions the token gets every permission the App holds on the
-// installation; with them it is scoped down to those.
 func (g *githubappToken) createGithubAppTokenDetailed(appID, installationID, pemString, githubApi string, permissions map[string]string) (string, time.Time, error) {
-	signedJWT, err := signAppJWT(appID, pemString)
+	created, err := CreateInstallationToken(context.Background(), g.httpClient, appID, installationID, pemString, githubApi, TokenScope{Permissions: permissions})
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	return created.Token, created.ExpiresAt, nil
+}
+
+// TokenScope narrows an installation token. Its zero value is everything the
+// App may do on the installation.
+type TokenScope struct {
+	// Repositories by name, without the owner.
+	Repositories []string `json:"repositories,omitempty"`
+	// Permissions by name, such as contents: read.
+	Permissions map[string]string `json:"permissions,omitempty"`
+}
+
+// CreatedToken is GitHub's answer to creating an installation token.
+type CreatedToken struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+	// Repositories the token is limited to; empty when it is not.
+	Repositories []struct {
+		FullName string `json:"full_name"`
+	} `json:"repositories"`
+}
+
+// CreateInstallationToken creates a token of a GitHub App's installation.
+func CreateInstallationToken(ctx context.Context, httpClient *http.Client, appID, installationID, pemString, githubApi string, scope TokenScope) (*CreatedToken, error) {
+	signedJWT, err := signAppJWT(appID, pemString)
+	if err != nil {
+		return nil, err
+	}
 
 	var requestBody io.Reader
-	if len(permissions) > 0 {
-		payload, err := json.Marshal(map[string]map[string]string{"permissions": permissions})
+	if len(scope.Permissions) > 0 || len(scope.Repositories) > 0 {
+		payload, err := json.Marshal(scope)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("failed to marshal installation token permissions: %w", err)
+			return nil, fmt.Errorf("failed to marshal installation token scope: %w", err)
 		}
 		requestBody = bytes.NewReader(payload)
 	}
 
 	url := fmt.Sprintf("%s/app/installations/%s/access_tokens", githubApi, installationID)
-	req, err := http.NewRequest("POST", url, requestBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, requestBody)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("failed to create installation token request: %w", err)
+		return nil, fmt.Errorf("failed to create installation token request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+signedJWT)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -194,9 +221,9 @@ func (g *githubappToken) createGithubAppTokenDetailed(appID, installationID, pem
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := g.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", time.Time{}, err
+		return nil, err
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -204,28 +231,43 @@ func (g *githubappToken) createGithubAppTokenDetailed(appID, installationID, pem
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", time.Time{}, err
+		return nil, err
 	}
-
 	if resp.StatusCode > 299 {
-		return "", time.Time{}, fmt.Errorf("GitHub error: %s", string(body))
+		return nil, fmt.Errorf("GitHub error: %s", string(body))
 	}
 
-	type tokenResponse struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+	created := &CreatedToken{}
+	if err := json.Unmarshal(body, created); err != nil {
+		return nil, err
 	}
-
-	var tr tokenResponse
-	if err = json.Unmarshal(body, &tr); err != nil {
-		return "", time.Time{}, err
+	if created.ExpiresAt.IsZero() {
+		created.ExpiresAt = time.Now().Add(1 * time.Hour)
 	}
+	return created, nil
+}
 
-	if tr.ExpiresAt.IsZero() {
-		tr.ExpiresAt = time.Now().Add(1 * time.Hour)
+// RevokeInstallationToken revokes an installation token, which only the token
+// itself can do. A token GitHub no longer accepts counts as revoked.
+func RevokeInstallationToken(ctx context.Context, httpClient *http.Client, githubApi, token string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, githubApi+"/installation/token", nil)
+	if err != nil {
+		return fmt.Errorf("failed to create the revoke request: %w", err)
 	}
-
-	return tr.Token, tr.ExpiresAt, nil
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusUnauthorized {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("GitHub answered %s: %s", resp.Status, body)
+	}
+	return nil
 }
 
 // signAppJWT signs the short-lived JWT that authenticates as the GitHub App

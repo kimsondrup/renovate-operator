@@ -22,6 +22,7 @@ import (
 	"renovate-operator/internal/policy"
 	"renovate-operator/internal/utils"
 	"renovate-operator/metricStore"
+	"renovate-operator/runTokens"
 
 	"github.com/go-logr/logr"
 	gitlab "gitlab.com/gitlab-org/api/client-go/v3"
@@ -71,15 +72,12 @@ const discardTimeout = 10 * time.Second
 const rateLimitPause = time.Minute
 
 // Prepared is a run's token, ready to mount.
-type Prepared struct {
-	SecretName string
-	TokenID    int64
-}
+type Prepared = runTokens.Prepared
 
 // ErrNotReady is returned when a run is asked for while the RenovateJob
 // cannot get tokens: its CredentialsReady condition is not True, it is being
 // deleted, or GitLab's rate limit was just reached. The run waits.
-var ErrNotReady = errors.New("the RenovateJob cannot get GitLab tokens at the moment")
+var ErrNotReady = runTokens.ErrNotReady
 
 // ErrMintRunning is returned by Finalize while a run of the RenovateJob is
 // getting its token.
@@ -743,19 +741,16 @@ func (m *minter) tokenSecret(ctx context.Context, job *api.RenovateJob, owner me
 	if project != "" {
 		labels[api.LabelProject] = utils.KubernetesCompatibleProjectName(project)
 	}
-	immutable := true
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            utils.GitlabTokenSecretName(job.Name, tokenID),
-			Namespace:       job.Namespace,
-			Labels:          labels,
-			OwnerReferences: []metav1.OwnerReference{owner},
+			Name:      utils.GitlabTokenSecretName(job.Name, tokenID),
+			Namespace: job.Namespace,
+			Labels:    labels,
 		},
-		Immutable: &immutable,
-		Data:      map[string][]byte{"RENOVATE_TOKEN": []byte(token)},
+		Data: map[string][]byte{"RENOVATE_TOKEN": []byte(token)},
 	}
-	if err := m.client.Create(ctx, secret); err != nil {
-		return "", fmt.Errorf("creating the token Secret: %w", err)
+	if err := runTokens.CreateSecret(ctx, m.client, secret, owner); err != nil {
+		return "", err
 	}
 	return secret.Name, nil
 }
@@ -902,18 +897,7 @@ func (m *minter) PrepareDiscovery(ctx context.Context, effective *api.RenovateJo
 }
 
 func (m *minter) HandOver(ctx context.Context, secretName string, job *batchv1.Job) error {
-	if secretName == "" {
-		return nil
-	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		secret := &corev1.Secret{}
-		if err := m.client.Get(ctx, client.ObjectKey{Namespace: job.Namespace, Name: secretName}, secret); err != nil {
-			return err
-		}
-		// Metadata stays writable on an immutable Secret; only data is frozen.
-		secret.OwnerReferences = []metav1.OwnerReference{ownerRef(batchv1.SchemeGroupVersion.String(), "Job", job.Name, job.UID)}
-		return m.client.Update(ctx, secret)
-	})
+	return runTokens.HandOver(ctx, m.client, secretName, job)
 }
 
 // ---- Status writes ----

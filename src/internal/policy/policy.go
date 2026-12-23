@@ -150,68 +150,105 @@ func ValidateSpecConsistency(spec api.RenovateJobSpec) error {
 		}
 	}
 	if spec.RunTokens.Gitlab != nil {
-		return validateGitlabRunTokens(spec)
+		if err := validateGitlabRunTokens(spec); err != nil {
+			return err
+		}
+	}
+	if spec.RunTokens.Github != nil {
+		return validateGithubRunTokens(spec)
 	}
 	return nil
+}
+
+// eitherObject ends the message of a contradiction in an effective spec.
+const eitherObject = ", on the RenovateJob or on the template it references"
+
+// validateGithubRunTokens keeps the run's own tokens the only GitHub App
+// tokens a pod sees, and the App's private key out of every pod.
+func validateGithubRunTokens(spec api.RenovateJobSpec) error {
+	if !spec.Provider.Is("github") {
+		return violationf(ReasonInvalidSpec, "spec.runTokens.github requires spec.provider.name github"+eitherObject)
+	}
+	ref := spec.GithubAppReference
+	if ref == nil {
+		return violationf(ReasonInvalidSpec, "spec.runTokens.github requires spec.githubAppReference"+eitherObject)
+	}
+	if ref.HostRulesSecretName != "" {
+		return violationf(ReasonInvalidSpec, "spec.runTokens.github cannot be combined with the hostRules of a GitHubAppInstallationSet: both give the runs tokens to read with"+eitherObject)
+	}
+	// spec.extraEnv takes precedence over what the operator sets.
+	for _, env := range spec.ExtraEnv {
+		if env.Name == "RENOVATE_TOKEN" || env.Name == AdditionalConfigFileEnvVar {
+			return violationf(ReasonInvalidSpec, "spec.extraEnv must not set %s while spec.runTokens.github is set%s", env.Name, eitherObject)
+		}
+	}
+	if where := referencesSecret(spec, ref.SecretName); where != "" {
+		return violationf(ReasonInvalidSpec, "%s must not reference the GitHub App's Secret %s while spec.runTokens.github is set: it never goes into a pod%s", where, ref.SecretName, eitherObject)
+	}
+	return nil
+}
+
+// referencesSecret returns the field of spec that puts the Secret into a pod,
+// "" for none.
+func referencesSecret(spec api.RenovateJobSpec, name string) string {
+	if spec.SecretRef == name {
+		return "spec.secretRef"
+	}
+	inEnvFrom := func(from corev1.EnvFromSource) bool {
+		return from.SecretRef != nil && from.SecretRef.Name == name
+	}
+	inEnv := func(env corev1.EnvVar) bool {
+		return env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == name
+	}
+	if slices.ContainsFunc(spec.ExtraEnvFrom, inEnvFrom) {
+		return "spec.extraEnvFrom"
+	}
+	if slices.ContainsFunc(spec.ExtraEnv, inEnv) {
+		return "spec.extraEnv"
+	}
+	for i, ic := range spec.InitContainers {
+		if slices.ContainsFunc(ic.EnvFrom, inEnvFrom) || slices.ContainsFunc(ic.Env, inEnv) {
+			return fmt.Sprintf("spec.initContainers[%d]", i)
+		}
+	}
+	for _, vol := range spec.ExtraVolumes {
+		if vol.Secret != nil && vol.Secret.SecretName == name {
+			return "spec.extraVolumes"
+		}
+		if vol.Projected != nil {
+			for _, src := range vol.Projected.Sources {
+				if src.Secret != nil && src.Secret.Name == name {
+					return "spec.extraVolumes"
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // validateGitlabRunTokens keeps the per-run token the only GitLab token
 // a pod sees, and the minting token out of every pod.
 func validateGitlabRunTokens(spec api.RenovateJobSpec) error {
 	cfg := spec.RunTokens.Gitlab
-	const suffix = ", on the RenovateJob or on the template it references"
 	if !spec.Provider.Is("gitlab") {
-		return violationf(ReasonInvalidSpec, "spec.runTokens.gitlab requires spec.provider.name gitlab"+suffix)
+		return violationf(ReasonInvalidSpec, "spec.runTokens.gitlab requires spec.provider.name gitlab"+eitherObject)
 	}
 	if err := cfg.Validate(); err != nil {
-		return violationf(ReasonInvalidSpec, "spec.runTokens.gitlab.%s%s", err.Error(), suffix)
+		return violationf(ReasonInvalidSpec, "spec.runTokens.gitlab.%s%s", err.Error(), eitherObject)
 	}
 	// spec.extraEnv takes precedence over envFrom, so it would replace the run's token.
 	for _, env := range spec.ExtraEnv {
 		if env.Name == "RENOVATE_TOKEN" {
-			return violationf(ReasonInvalidSpec, "spec.extraEnv must not set RENOVATE_TOKEN while spec.runTokens.gitlab is set"+suffix)
+			return violationf(ReasonInvalidSpec, "spec.extraEnv must not set RENOVATE_TOKEN while spec.runTokens.gitlab is set"+eitherObject)
 		}
 	}
-	minting := cfg.SecretName
-	mounted := func(where string) error {
-		return violationf(ReasonInvalidSpec, "%s must not reference the minting token Secret %s: it never goes into a pod%s", where, minting, suffix)
-	}
-	if spec.SecretRef == minting {
-		return mounted("spec.secretRef")
-	}
-	inEnvFrom := func(from corev1.EnvFromSource) bool {
-		return from.SecretRef != nil && from.SecretRef.Name == minting
-	}
-	inEnv := func(env corev1.EnvVar) bool {
-		return env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == minting
-	}
-	if slices.ContainsFunc(spec.ExtraEnvFrom, inEnvFrom) {
-		return mounted("spec.extraEnvFrom")
-	}
-	if slices.ContainsFunc(spec.ExtraEnv, inEnv) {
-		return mounted("spec.extraEnv")
-	}
-	for i, ic := range spec.InitContainers {
-		if slices.ContainsFunc(ic.EnvFrom, inEnvFrom) || slices.ContainsFunc(ic.Env, inEnv) {
-			return mounted(fmt.Sprintf("spec.initContainers[%d]", i))
-		}
-	}
-	for _, vol := range spec.ExtraVolumes {
-		if vol.Secret != nil && vol.Secret.SecretName == minting {
-			return mounted("spec.extraVolumes")
-		}
-		if vol.Projected != nil {
-			for _, src := range vol.Projected.Sources {
-				if src.Secret != nil && src.Secret.Name == minting {
-					return mounted("spec.extraVolumes")
-				}
-			}
-		}
+	if where := referencesSecret(spec, cfg.SecretName); where != "" {
+		return violationf(ReasonInvalidSpec, "%s must not reference the minting token Secret %s: it never goes into a pod%s", where, cfg.SecretName, eitherObject)
 	}
 	// Without its own token, webhook sync would have nothing that may manage
 	// hooks: the minting token is not used for anything but tokens and lookups.
 	if w := spec.Webhook; w != nil && w.Enabled && w.Sync != nil && w.Sync.Enabled && w.Sync.SecretRef == nil {
-		return violationf(ReasonInvalidSpec, "spec.webhook.sync.secretRef must be set while spec.runTokens.gitlab is set: managing hooks needs a Maintainer token of its own"+suffix)
+		return violationf(ReasonInvalidSpec, "spec.webhook.sync.secretRef must be set while spec.runTokens.gitlab is set: managing hooks needs a Maintainer token of its own"+eitherObject)
 	}
 	return nil
 }

@@ -27,6 +27,7 @@ import (
 	"renovate-operator/controllers"
 	gitProviderClientFactory "renovate-operator/gitProviderClients/factory"
 	"renovate-operator/github"
+	"renovate-operator/githubTokens"
 	"renovate-operator/gitlabTokens"
 	"renovate-operator/health"
 	crdManager "renovate-operator/internal/crdManager"
@@ -38,6 +39,7 @@ import (
 	"renovate-operator/internal/renovate"
 	"renovate-operator/internal/telemetry"
 	"renovate-operator/metricStore"
+	"renovate-operator/runTokens"
 	"renovate-operator/scheduler"
 	"renovate-operator/ui"
 	"renovate-operator/webhook"
@@ -938,6 +940,15 @@ func main() {
 		Transport: telemetry.WrapTransport(http.DefaultTransport),
 	}), ctrl.Log.WithName("gitlab-tokens"))
 
+	runTokenMinter := runTokens.ByPlatform{
+		Client: mgr.GetClient(),
+		Gitlab: gitlabMinter,
+		Github: githubTokens.NewMinter(mgr.GetClient(), guardRails, &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: telemetry.WrapTransport(http.DefaultTransport),
+		}, ctrl.Log.WithName("github-tokens")),
+	}
+
 	discovery := renovate.NewDiscoveryAgent(
 		mgr.GetScheme(),
 		mgr.GetClient(),
@@ -945,7 +956,7 @@ func main() {
 		jobMgr,
 		podLogReader,
 		guardRails,
-		renovate.WithGitlabTokens(gitlabMinter),
+		renovate.WithRunTokens(runTokenMinter),
 	)
 
 	cronManager := scheduler.NewScheduler(ctrl.Log.WithName("scheduler"), health)
@@ -987,7 +998,7 @@ func main() {
 		ls,
 		podLogReader,
 		guardRails,
-		renovate.WithGitlabTokens(gitlabMinter),
+		renovate.WithRunTokens(runTokenMinter),
 	)
 
 	githubAppToken := github.NewGitHubAppTokenCreatorWithLogger(mgr.GetClient(), ctrl.Log.WithName("github-app-token"), guardRails)

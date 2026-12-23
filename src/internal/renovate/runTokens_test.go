@@ -16,6 +16,7 @@ import (
 	"renovate-operator/internal/policy"
 	"renovate-operator/internal/types"
 	"renovate-operator/internal/utils"
+	"renovate-operator/runTokens"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -51,8 +52,8 @@ func TestRunTokenSecretIsMountedLastAndAnnotated(t *testing.T) {
 		wantSecret string
 		wantID     string
 	}{
-		"executor":  {newRenovateJob(job, "team-a/app", withGitlabToken("rj-gitlab-token-abc", 1234)), "rj-gitlab-token-abc", "1234"},
-		"discovery": {newDiscoveryJob(job, withGitlabToken("rj-gitlab-token-def", 99)), "rj-gitlab-token-def", "99"},
+		"executor":  {newRenovateJob(job, "team-a/app", withRunToken("rj-gitlab-token-abc", 1234)), "rj-gitlab-token-abc", "1234"},
+		"discovery": {newDiscoveryJob(job, withRunToken("rj-gitlab-token-def", 99)), "rj-gitlab-token-def", "99"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -123,7 +124,7 @@ func TestAcceptedCandidatesHoldATokenJobUntilItsTokensCanBeCreated(t *testing.T)
 	}
 	cases := map[string]struct {
 		job    api.RenovateJob
-		minter gitlabTokens.Minter
+		minter runTokens.Minter
 		want   []string
 	}{
 		"without a minter": {job: readyTokenJob()},
@@ -132,7 +133,7 @@ func TestAcceptedCandidatesHoldATokenJobUntilItsTokensCanBeCreated(t *testing.T)
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			e := &renovateExecutor{logger: testLogger, policy: tokenJobPolicy(), manager: mgr, gitlab: c.minter}
+			e := &renovateExecutor{logger: testLogger, policy: tokenJobPolicy(), manager: mgr, tokens: c.minter}
 			var got []string
 			for _, candidate := range e.acceptedCandidates(context.Background(), []api.RenovateJob{c.job}) {
 				got = append(got, candidate.project.Name)
@@ -148,23 +149,23 @@ func TestAcceptedCandidatesHoldATokenJobUntilItsTokensCanBeCreated(t *testing.T)
 // get token 77 in Secret rj-gitlab-token-disc. It records every other call it
 // answers in calls; its other methods panic.
 type fakeMinter struct {
-	gitlabTokens.Minter
-	prepareExecutor func(project string) (gitlabTokens.Prepared, error)
+	runTokens.Minter
+	prepareExecutor func(project string) (runTokens.Prepared, error)
 	// PrepareDiscovery's error, when set
 	discoveryErr error
 	calls        *[]string
 }
 
-func (f fakeMinter) PrepareExecutor(_ context.Context, _ *api.RenovateJob, project string) (gitlabTokens.Prepared, error) {
+func (f fakeMinter) PrepareExecutor(_ context.Context, _ *api.RenovateJob, project string) (runTokens.Prepared, error) {
 	return f.prepareExecutor(project)
 }
 
-func (f fakeMinter) PrepareDiscovery(context.Context, *api.RenovateJob) (gitlabTokens.Prepared, error) {
+func (f fakeMinter) PrepareDiscovery(context.Context, *api.RenovateJob) (runTokens.Prepared, error) {
 	*f.calls = append(*f.calls, "PrepareDiscovery")
 	if f.discoveryErr != nil {
-		return gitlabTokens.Prepared{}, f.discoveryErr
+		return runTokens.Prepared{}, f.discoveryErr
 	}
-	return gitlabTokens.Prepared{SecretName: "rj-gitlab-token-disc", TokenID: 77}, nil
+	return runTokens.Prepared{SecretName: "rj-gitlab-token-disc", TokenID: 77}, nil
 }
 
 func (f fakeMinter) HandOver(_ context.Context, secretName string, job *batchv1.Job) error {
@@ -191,8 +192,8 @@ func TestDispatchFailsARunWhoseTokenCouldNotBeCreated(t *testing.T) {
 		want    api.RenovateProjectStatus
 	}{
 		"token not created": {errors.New("creating the token: 500 Internal Server Error"), api.JobStatusFailed},
-		"job not ready":     {gitlabTokens.ErrNotReady, api.JobStatusScheduled},
-		"job being deleted": {fmt.Errorf("%w: it is being deleted", gitlabTokens.ErrNotReady), api.JobStatusScheduled},
+		"job not ready":     {runTokens.ErrNotReady, api.JobStatusScheduled},
+		"job being deleted": {fmt.Errorf("%w: it is being deleted", runTokens.ErrNotReady), api.JobStatusScheduled},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -219,8 +220,8 @@ func TestDispatchFailsARunWhoseTokenCouldNotBeCreated(t *testing.T) {
 				logger:  testLogger,
 				policy:  tokenJobPolicy(),
 				manager: mgr,
-				gitlab: fakeMinter{prepareExecutor: func(string) (gitlabTokens.Prepared, error) {
-					return gitlabTokens.Prepared{}, tc.mintErr
+				tokens: fakeMinter{prepareExecutor: func(string) (runTokens.Prepared, error) {
+					return runTokens.Prepared{}, tc.mintErr
 				}},
 			}
 
@@ -279,11 +280,11 @@ func TestDispatchCreatesAtMostMaxParallelMintsTokensATick(t *testing.T) {
 		logger:  testLogger,
 		policy:  tokenJobPolicy(),
 		manager: mgr,
-		gitlab: fakeMinter{calls: &calls, prepareExecutor: func(string) (gitlabTokens.Prepared, error) {
+		tokens: fakeMinter{calls: &calls, prepareExecutor: func(string) (runTokens.Prepared, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			mints++
-			return gitlabTokens.Prepared{}, errors.New("not needed here")
+			return runTokens.Prepared{}, errors.New("not needed here")
 		}},
 	}
 
@@ -346,11 +347,11 @@ func TestDispatchHandsEachRunItsOwnToken(t *testing.T) {
 		logger:  testLogger,
 		policy:  tokenJobPolicy(),
 		manager: queuedManager(map[string]string{"rj": "team-a/app", "plain": "team-b/lib"}),
-		gitlab: fakeMinter{calls: &calls, prepareExecutor: func(project string) (gitlabTokens.Prepared, error) {
+		tokens: fakeMinter{calls: &calls, prepareExecutor: func(project string) (runTokens.Prepared, error) {
 			if project != "team-a/app" {
 				t.Errorf("PrepareExecutor(%s), whose job does not use runTokens.gitlab", project)
 			}
-			return gitlabTokens.Prepared{SecretName: "rj-gitlab-token-abc", TokenID: 1234}, nil
+			return runTokens.Prepared{SecretName: "rj-gitlab-token-abc", TokenID: 1234}, nil
 		}},
 	}
 
@@ -443,11 +444,11 @@ func TestDispatchRevokesTheTokenOfARunWhoseJobWasNotCreated(t *testing.T) {
 				logger:  testLogger,
 				policy:  tokenJobPolicy(),
 				manager: mgr,
-				gitlab: fakeMinter{calls: &calls, prepareExecutor: func(project string) (gitlabTokens.Prepared, error) {
+				tokens: fakeMinter{calls: &calls, prepareExecutor: func(project string) (runTokens.Prepared, error) {
 					if project == "team-b/lib" {
-						return gitlabTokens.Prepared{SecretName: "later-gitlab-token-def", TokenID: 5678}, nil
+						return runTokens.Prepared{SecretName: "later-gitlab-token-def", TokenID: 5678}, nil
 					}
-					return gitlabTokens.Prepared{SecretName: "rj-gitlab-token-abc", TokenID: 1234}, nil
+					return runTokens.Prepared{SecretName: "rj-gitlab-token-abc", TokenID: 1234}, nil
 				}},
 			}
 
@@ -475,9 +476,9 @@ func TestRevokeUnusedRevokesTheTokensOfRunsNotStarted(t *testing.T) {
 	for _, project := range []string{"team-a/started", "team-a/failed", "team-a/no-token", "team-a/later"} {
 		picked = append(picked, scheduledCandidate{project: crdManager.RenovateProjectStatus{Name: project}, renovateJob: &job})
 	}
-	tokens := []mintResult{{Prepared: gitlabTokens.Prepared{TokenID: 11}}, {Prepared: gitlabTokens.Prepared{TokenID: 12}}, {}, {Prepared: gitlabTokens.Prepared{TokenID: 14}}}
+	tokens := []mintResult{{Prepared: runTokens.Prepared{TokenID: 11}}, {Prepared: runTokens.Prepared{TokenID: 12}}, {}, {Prepared: runTokens.Prepared{TokenID: 14}}}
 	var calls []string
-	e := &renovateExecutor{gitlab: fakeMinter{calls: &calls}}
+	e := &renovateExecutor{tokens: fakeMinter{calls: &calls}}
 
 	e.revokeUnused(context.Background(), picked[1:], tokens[1:])
 	if d := cmp.Diff([]string{"RevokeExecutor team-a/failed 12", "RevokeExecutor team-a/later 14"}, calls); d != "" {
@@ -518,7 +519,7 @@ func TestAFinishedRunRevokesTheTokenItsJobCarries(t *testing.T) {
 			scheme := policyScheme(t)
 			var calls []string
 			e := NewRenovateExecutor(scheme, mgr, fake.NewClientBuilder().WithScheme(scheme).WithObjects(k8sJob).Build(), testLogger, nil,
-				fakeLogStore{}, &fakePodLogReader{}, tokenJobPolicy(), WithGitlabTokens(fakeMinter{calls: &calls}))
+				fakeLogStore{}, &fakePodLogReader{}, tokenJobPolicy(), WithRunTokens(fakeMinter{calls: &calls}))
 
 			if err := e.ProcessProjectJobResult(context.Background(), k8sJob, "team-a/app", crdManager.RenovateJobIdentifier{Name: "rj", Namespace: "default"}); err != nil {
 				t.Fatal(err)
@@ -549,12 +550,12 @@ func TestCreateDiscoveryJobRefusesATokenJobThatCannotGetAToken(t *testing.T) {
 			var calls []string
 			var opts []Option
 			if c.minter {
-				opts = append(opts, WithGitlabTokens(fakeMinter{calls: &calls}))
+				opts = append(opts, WithRunTokens(fakeMinter{calls: &calls}))
 			}
 			da := NewDiscoveryAgent(scheme, cl, testLogger, nil, nil, tokenJobPolicy(), opts...)
 
-			if _, err := da.CreateDiscoveryJob(context.Background(), c.job, DiscoveryJobOptions{}); !errors.Is(err, gitlabTokens.ErrNotReady) {
-				t.Errorf("CreateDiscoveryJob: %v, want %v", err, gitlabTokens.ErrNotReady)
+			if _, err := da.CreateDiscoveryJob(context.Background(), c.job, DiscoveryJobOptions{}); !errors.Is(err, runTokens.ErrNotReady) {
+				t.Errorf("CreateDiscoveryJob: %v, want %v", err, runTokens.ErrNotReady)
 			}
 			if jobs := createdJobs(t, cl); len(jobs) != 0 {
 				t.Errorf("created %d Kubernetes Jobs, want none", len(jobs))
@@ -577,7 +578,7 @@ func TestADiscoveryRunGetsItsOwnTokenAndRevokesIt(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
 	mgr := &fakeJobManager{getJobFn: func(context.Context, string, string) (*api.RenovateJob, error) { return &job, nil }}
 	var calls []string
-	da := NewDiscoveryAgent(scheme, c, testLogger, mgr, nil, tokenJobPolicy(), WithGitlabTokens(fakeMinter{calls: &calls}))
+	da := NewDiscoveryAgent(scheme, c, testLogger, mgr, nil, tokenJobPolicy(), WithRunTokens(fakeMinter{calls: &calls}))
 
 	if _, err := da.CreateDiscoveryJob(context.Background(), job, DiscoveryJobOptions{}); err != nil {
 		t.Fatal(err)
@@ -615,9 +616,9 @@ func TestADiscoveryRunThatGetsNoTokenLeavesNothingBehind(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
 	var calls []string
 	da := NewDiscoveryAgent(scheme, cl, testLogger, nil, nil, tokenJobPolicy(),
-		WithGitlabTokens(fakeMinter{calls: &calls, discoveryErr: errors.New("refused")}))
+		WithRunTokens(fakeMinter{calls: &calls, discoveryErr: errors.New("refused")}))
 
-	const want = "failed to create the discovery run's GitLab token: refused"
+	const want = "failed to create the discovery run's token: refused"
 	if _, err := da.CreateDiscoveryJob(context.Background(), readyTokenJob(), DiscoveryJobOptions{}); err == nil || err.Error() != want {
 		t.Errorf("CreateDiscoveryJob: %v, want %q", err, want)
 	}
@@ -653,7 +654,7 @@ func TestADiscoveryRunWhoseJobIsNotCreatedRevokesItsToken(t *testing.T) {
 			scheme := policyScheme(t)
 			cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(c.funcs).Build()
 			var calls []string
-			da := NewDiscoveryAgent(scheme, cl, testLogger, nil, nil, tokenJobPolicy(), WithGitlabTokens(fakeMinter{calls: &calls}))
+			da := NewDiscoveryAgent(scheme, cl, testLogger, nil, nil, tokenJobPolicy(), WithRunTokens(fakeMinter{calls: &calls}))
 
 			if _, err := da.CreateDiscoveryJob(context.Background(), job, DiscoveryJobOptions{}); err == nil || err.Error() != c.wantErr {
 				t.Errorf("CreateDiscoveryJob: %v, want %q", err, c.wantErr)
@@ -693,13 +694,13 @@ func TestARunGoesByItsProjectOnceItsTokenIsCreated(t *testing.T) {
 			e := &renovateExecutor{
 				client: c, scheme: scheme, logger: testLogger, policy: tokenJobPolicy(),
 				manager: queuedManager(map[string]string{"rj": "team-a/app"}),
-				gitlab: fakeMinter{calls: &calls, prepareExecutor: func(string) (gitlabTokens.Prepared, error) {
+				tokens: fakeMinter{calls: &calls, prepareExecutor: func(string) (runTokens.Prepared, error) {
 					rp := &api.RenovateProject{}
 					if err := c.Get(context.Background(), client.ObjectKeyFromObject(queuedProject("rj", "team-a/app")), rp); err != nil {
-						return gitlabTokens.Prepared{}, err
+						return runTokens.Prepared{}, err
 					}
 					tc.change(&rp.Status)
-					return gitlabTokens.Prepared{SecretName: "rj-gitlab-token-1234", TokenID: 1234}, c.Update(context.Background(), rp)
+					return runTokens.Prepared{SecretName: "rj-gitlab-token-1234", TokenID: 1234}, c.Update(context.Background(), rp)
 				}},
 			}
 			if err := e.dispatchScheduled(context.Background(), []api.RenovateJob{readyTokenJob()}, 0, map[string]int{}, executionOptions{}); err != nil {
@@ -733,11 +734,11 @@ func TestRunsWithoutATokenStartFirst(t *testing.T) {
 	e := &renovateExecutor{
 		client: c, scheme: scheme, logger: testLogger, policy: tokenJobPolicy(),
 		manager: queuedManager(map[string]string{"rj": "team-a/app", "plain": "team-b/lib"}),
-		gitlab: fakeMinter{calls: &calls, prepareExecutor: func(string) (gitlabTokens.Prepared, error) {
+		tokens: fakeMinter{calls: &calls, prepareExecutor: func(string) (runTokens.Prepared, error) {
 			for _, j := range createdJobs(t, c) {
 				started = append(started, j.Annotations[api.ProjectAnnotationKey])
 			}
-			return gitlabTokens.Prepared{SecretName: "rj-gitlab-token-1234", TokenID: 1234}, nil
+			return runTokens.Prepared{SecretName: "rj-gitlab-token-1234", TokenID: 1234}, nil
 		}},
 	}
 	if err := e.dispatchScheduled(context.Background(), []api.RenovateJob{readyTokenJob(), plain}, 0, map[string]int{}, executionOptions{}); err != nil {
